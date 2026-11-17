@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Pixel Chennai</title>
+<meta name="description" content="Greater Chennai as one explorable pixel-art isometric map, from Ennore Port to Mahabalipuram.">
+<meta name="theme-color" content="#201e1c">
+<link rel="canonical" href="https://pixelchennai.com/">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Pixel Chennai">
+<meta property="og:title" content="Pixel Chennai">
+<meta property="og:description" content="Greater Chennai as one explorable pixel-art isometric map, from Ennore Port to Mahabalipuram.">
+<meta property="og:url" content="https://pixelchennai.com/">
+<meta property="og:image" content="https://pixelchennai.com/og.jpg">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="The Marina lighthouse and beach in Chennai, drawn as isometric pixel art">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:creator" content="@rcdexta">
+<meta name="twitter:image" content="https://pixelchennai.com/og.jpg">
+<link rel="icon" href="/favicon.svg?v=2" type="image/svg+xml">
+<link rel="icon" href="/favicon-32.png?v=2" sizes="32x32" type="image/png">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png?v=2">
+<link rel="preload" href="/fonts/latin-text-400.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/viewer_x6.json?v=2" as="fetch" crossorigin>
+<link rel="preload" href="/cover_x6.json?v=1" as="fetch" crossorigin>
+<link rel="preconnect" href="https://tiles.pixelchennai.com">
+<link rel="stylesheet" href="/fonts/fonts.css?v=9">
+<link rel="stylesheet" href="/viewer.css?v=22">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/openseadragon/4.1.0/openseadragon.min.js"></script>
+</head>
+<body>
+<div id="map" role="application" aria-label="Map of Greater Chennai. Drag to move, scroll or pinch to zoom."></div>
+
+<header class="brand">
+  <a class="logo chip" href="/" aria-label="Pixel Chennai, whole map"><span class="logo-en">Pixel Chennai</span><span class="logo-ta" lang="ta">சென்னை</span></a>
+  <div class="presence chip" role="status" hidden><i class="dot" aria-hidden="true"></i><span></span></div>
+</header>
+
+<div class="topright">
+  <form class="search chip" role="search" autocomplete="off">
+    <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+    <input type="search" id="q" placeholder="A place, a street or lat, long" aria-label="Search the map" aria-controls="results" aria-autocomplete="list">
+    <kbd aria-hidden="true">/</kbd>
+  </form>
+  <nav class="tools chip" aria-label="Map tools"></nav>
+  <div class="results chip" id="results" role="listbox" hidden></div>
+</div>
+
+<aside class="dock chip" aria-live="polite" hidden></aside>
+<nav class="strip chip" aria-label="Places on this map" hidden></nav>
+
+
+<div class="mini" role="img" aria-label="Where you are in Greater Chennai, north up" hidden>
+  <img alt="" width="250" height="600" draggable="false">
+  <svg aria-hidden="true"><polygon /><circle r="14" /></svg>
+  <span class="mini-n" aria-hidden="true"><svg viewBox="0 0 10 12"><path d="M5 0 10 12 5 9 0 12Z" /></svg>N</span>
+</div>
+<div class="credit chip">© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors, Overture Maps</div>
+<div class="toast" role="status" aria-live="polite"></div>
+
+<script src="/viewer.js?v=33" data-data="/viewer_x6.json?v=2" data-search="/search_x6.json?v=2" data-base='{"u":"https://tiles.pixelchennai.com/tiles/chennai_x6b_files/","w":310851,"h":219672}' data-ai='{"u":"https://tiles.pixelchennai.com/tiles/chennai_ai_x6_files/","w":621702,"h":439344}' data-cover="/cover_x6.json?v=1" data-tv="2" data-bg="#201e1c"></script>
+<script src="/report.js?v=14" data-map="x6"></script>
+<!-- Cloudflare Web Analytics: page views, referrers, countries, devices; no cookies -->
+<script defer src="https://static.cloudflareinsights.com/beacon.min.js" data-cf-beacon='{"token": "69519c6dd0914b4db80e12155700b5e1"}'></script>
+</body>
+</html>

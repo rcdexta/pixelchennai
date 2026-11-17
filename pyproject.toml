@@ -1,0 +1,21 @@
+[project]
+name = "pixelchennai"
+version = "0.1.0"
+description = "An AI-painted isometric map of a whole city, from open map data"
+authors = [
+    { name = "RC (@rcdexta)" }
+]
+requires-python = ">=3.13"
+dependencies = [
+    "google-genai>=3.0.0",
+    "numpy>=2.5.4",
+    "overturemaps>=2.1.0",
+    "pillow>=13.0.0",
+    "pyproj>=3.8.0",
+    "rasterio>=1.5.2",
+    "requests>=2.34.2",
+    "shapely>=2.2.0",
+]
+
+["uv_build>=0.13.4,<0.14.0"]
+build-backend = "uv_build"
