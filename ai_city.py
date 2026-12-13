@@ -29,6 +29,14 @@ CAP = float(os.environ.get('AI_CAP_USD', 'inf'))
 ONLY = set()                                     # run --only FILE: restrict submissions to these tile keys (samples)
 NO_REF = bool(os.environ.get('AI_NO_REF'))       # leave the style reference out: the model sometimes pastes it in (ref_leak)
 LEAK_MAX = 1.0                                   # ai_checks.ref_leak above this fails the tile
+# switches for repainting some tiles from a changed base (the flyovers, 2026-11-19); each changes nothing when unset
+DRY = bool(os.environ.get('AI_DRY'))             # redo: build the inputs and the batch file, log the count and the cost; upload and save nothing
+NEW_BASE = bool(os.environ.get('AI_NEW_BASE'))   # a neighbour flagged new_base and still marked force_redo shows the old base: it passes nothing on, its side is covered
+CAP_SINCE = os.environ.get('AI_CAP_SINCE')       # AI_CAP_USD counts only tries of this wave and later (a cap for one repaint)
+NOTE = os.environ.get('AI_NOTE')                 # one more line for every prompt of this run
+NOTES = json.load(open(os.environ['AI_NOTES'])) if os.environ.get('AI_NOTES') else {}   # {tile key: note}: a tile's own line, in place of AI_NOTE
+NO_SAND = bool(os.environ.get('AI_NO_SAND'))     # an inland repaint: sand in a border strip is not carried on (STYLE_TEXT, never STYLE_SAND)
+LOCAL = bool(os.environ.get('AI_LOCAL'))         # stitch: tiles whose raw art was cleared from disk count as never drawn; chunks they touch are skipped
 MODEL = 'models/gemini-nano-banana-2.1'
 T, OV, UP, TRIES, JOB_MAX = 1024, 256, 2, 3, 400
 ST = T - OV
@@ -271,7 +279,7 @@ def has_sand(path):
     return float(((a[..., 0] > 190) & (a[..., 1] > 150) & (a[..., 0] - a[..., 2] > 50)).mean()) > 0.06
 
 def request_line(key, k, t, inp=None, border=None):
-    style = COAST if t.get('coast') else STYLE if not NO_REF else STYLE_SAND if has_sand(inp or f'{RUN}/inputs/{k}.png') else STYLE_TEXT
+    style = COAST if t.get('coast') else STYLE if not NO_REF else STYLE_SAND if not NO_SAND and has_sand(inp or f'{RUN}/inputs/{k}.png') else STYLE_TEXT
     prompt = ai_tile.PROMPT + '\n' + style + '\n' + ANTI_COPY + '\n' + STANDING
     if NO_REF and empty_input(k) and not t.get('coast'): prompt += '\n' + EMPTY
     if t['hints']:
@@ -284,6 +292,7 @@ def request_line(key, k, t, inp=None, border=None):
     for x, y, r, name in t.get('lm_nb', []):
         prompt += (f'\n{name} stands at the edge of this tile and is ALREADY drawn in the finished border art from the neighbouring '
                    'tile. Continue it exactly as drawn there and do not draw another copy of it anywhere in this tile.')
+    if NOTES.get(k) or NOTE: prompt += '\n' + (NOTES.get(k) or NOTE)
     if no_water(k, t):
         prompt += '\nThere is NO sea, river or pond anywhere in this tile; do not draw any water.'
     if border:
@@ -302,7 +311,8 @@ def request_line(key, k, t, inp=None, border=None):
         'contents': [{'role': 'user', 'parts': [{'text': prompt}, img, *([] if NO_REF else [style_ref()]), *[p for _, p in photos]]}],
         'generation_config': {'response_modalities': ['IMAGE'], 'image_config': {'aspect_ratio': '1:1', 'image_size': '2K'}}}})
 
-def spent(st): return sum(1 for t in st['tiles'].values() if not t.get('imported') for _ in t['tries']) * COST
+def spent(st):
+    return sum(1 for t in st['tiles'].values() if not t.get('imported') for x in t['tries'] if CAP_SINCE is None or x.get('wave', -1) >= int(CAP_SINCE)) * COST
 
 def over_cap(st, n):
     if spent(st) + n * COST <= CAP: return False
@@ -499,7 +509,7 @@ def seam_mask(k, t, tiles, bands=None):
     me = np.asarray(Image.open(chosen(t)['path'])).astype(np.int16); N = T * UP; O = OV * UP
     alpha = np.ones((N, N), bool); cover = chosen(t).get('cover', [])
     for side, (di, dj, dst_box, src_box) in NEIGH.items():
-        kind = 'deep' if side in cover else (bands or {}).get((k, side))
+        kind = 'deep' if side in cover else 'yield' if side in chosen(t).get('yield', []) else (bands or {}).get((k, side))   # 'yield' on a try: the neighbour's art takes that overlap (set by hand)
         lo, hi = (int(O * f) for f in {'deep': (0.04, 0.35), 'yield': (0.65, 0.96)}.get(kind, (0.12, 0.88)))
         nb = tiles.get(f"{t['i'] + di}_{t['j'] + dj}"); b = chosen(nb) if nb else None
         if not b: continue
@@ -653,7 +663,13 @@ def level_tiles(tiles, low, LF=16):
     return corr
 
 def stitch():
-    st = jload(f'{RUN}/state.json'); tiles = st['tiles']
+    st = jload(f'{RUN}/state.json'); tiles = st['tiles']; short = set()
+    if LOCAL:
+        gone = [k for k, t in tiles.items() if chosen(t) and not os.path.exists(chosen(t)['path'])]
+        for k in gone:
+            t = tiles.pop(k)
+            short |= {(cx, cy) for cx in range(t['x0'] * UP // 4096, (t['x0'] * UP + T * UP - 1) // 4096 + 1) for cy in range(t['y0'] * UP // 4096, (t['y0'] * UP + T * UP - 1) // 4096 + 1)}
+        log(f'local stitch: {len(gone)} drawn tiles have no art on disk; the {len(short)} chunks they touch cannot be rebuilt')
     os.makedirs(f'{RUN}/masks', exist_ok=True); os.makedirs(f'{OUT}/chunks', exist_ok=True)
     layered = [(k, t) for k, t in tiles.items() if chosen(t) and wave_of(t, chosen(t)) >= 1]
     bands = stale_bands(tiles) if os.environ.get('AI_STALE') else {}
@@ -868,6 +884,7 @@ def stitch():
         kt[0] in ONLY for dx in (-1, 0, 1) for dy in (-1, 0, 1) for kt in by_chunk.get((k[0] + dx, k[1] + dy), []))))   # a sample: its chunks
     if os.environ.get('AI_CHUNKS'):                    # re-stitch only these chunks ("cx_cy" per line), e.g. the coast after a sea-rule change
         want = set(open(os.environ['AI_CHUNKS']).read().split()); keys = [k for k in keys if f'{k[0]}_{k[1]}' in want]
+    if short: log(f'local stitch: skipping {sum(k in short for k in keys)} asked-for chunks that need cleared art'); keys = [k for k in keys if k not in short]
     log(f'{len(keys)} output chunks with content')
     with ThreadPoolExecutor(6) as ex:
         for n, _ in enumerate(ex.map(one, keys), 1):
@@ -944,6 +961,7 @@ def border_input(k, t, tiles, path):
     ref = leak_ref().resize((T, T), Image.LANCZOS)
     for side, (di, dj, dst_box, src_box) in NEIGH.items():
         nb = tiles.get(f"{t['i'] + di}_{t['j'] + dj}"); b = chosen(nb) if nb else None
+        if b and NEW_BASE and nb.get('new_base') and nb.get('force_redo'): cover.append(side); continue   # its art shows the old base: draw fresh, cover it
         if not b or (nb.get('leak') and nb.get('force_redo')): continue          # don't pass a pasted reference on
         if f"{t['i'] + di}_{t['j'] + dj}" in t.get('lm_skip', []): cover.append(side); continue   # holds a stray landmark copy
         strip = Image.open(b['path']).resize((T, T), Image.LANCZOS).crop(src_box)
@@ -974,10 +992,10 @@ def border_input(k, t, tiles, path):
     inp.save(path); t['_cover'] = cover; return border
 
 def redo(attempts=3, waves=((2, 0), (3, 1)), prefer=False):
-    st = jload(f'{RUN}/state.json'); tiles = st['tiles']; c = client()
+    st = jload(f'{RUN}/state.json'); tiles = st['tiles']; c = None if DRY else client()
     for wave, pas in waves:
         for a in range(attempts):
-            wait(st)
+            if not DRY: wait(st)
             keys = [k for k, t in sorted(tiles.items()) if (t['pas'] == pas if isinstance(pas, int) else k in pas) and chosen(t) and not t.get('imported') and (not chosen(t)['check']['ok'] or t.get('force_redo'))
                     and sum(1 for x in t['tries'] if x.get('wave') == wave) == a]
             if ONLY: keys = [k for k in keys if k in ONLY]
@@ -991,13 +1009,16 @@ def redo(attempts=3, waves=((2, 0), (3, 1)), prefer=False):
                         t = tiles[k]; ip = f'{RUN}/inputs/{k}_w{wave}a{a}.png'; border = border_input(k, t, tiles, ip)
                         idx[k] = len(t['tries']); t['tries'].append(dict(wave=wave, input=ip, border=border, cover=t.pop('_cover', []), **({'window': t.pop('_window')} if t.get('_window') else {}), **({'prefer': True} if prefer else {})))
                         fh.write(request_line(f'{k}|{idx[k]}', k, t, inp=ip, border=border) + '\n')
+                if DRY: log(f'dry run: {path} ready ({os.path.getsize(path) / 1e6:.0f} MB, {len(part)} requests, ~${len(part) * COST:.2f}); not uploaded'); continue
                 log(f'uploading {path} ({os.path.getsize(path) / 1e6:.0f} MB, {len(part)} tiles)')
                 f = upload(c, path)
                 job = c.batches.create(model=MODEL, src=f.name, config={'display_name': f'chennai-w{wave}-a{a + 1}-{n}'})
                 for k in part: tiles[k]['tries'][idx[k]]['job'] = job.name
                 st['jobs'].append(dict(name=job.name, pas=pas if isinstance(pas, int) else -1, rnd=None, idx=idx, keys=part, state='SUBMITTED', file=path, src=f.name))
                 jsave(f'{RUN}/state.json', st); log(f'submitted {job.name} with {len(part)} tiles')
+            if DRY: break                                   # a second attempt needs the results of the first
             wait(st)
+    if DRY: log(f'dry run complete: first attempts would cost ~${spent(st):.2f} against a cap of ${CAP:.0f}; state not saved'); return
     left = sum(1 for t in tiles.values() if chosen(t) and not chosen(t)['check']['ok'])
     log(f'redo complete, {left} tiles still below the bar (best attempt kept)')
 
@@ -1034,7 +1055,7 @@ def status():
     st = jload(f'{RUN}/state.json')
     from collections import Counter
     print(Counter((('pass %d' % (t['pas'] + 1)), t['status'], len(t['tries'])) for t in st['tiles'].values()))
-    for j in st['jobs']: print(j['name'], j['state'], f"pass {j['pas'] + 1} round {j['rnd'] + 1}", len(j['keys']))
+    for j in st['jobs']: print(j['name'], j['state'], f"pass {j['pas'] + 1} round {j['rnd'] + 1}" if j['rnd'] is not None else 'redo', len(j['keys']))
 
 # ---------------------------------------------------------------- regrade (2026-11-14)
 def regrade_ctx():
@@ -1051,6 +1072,7 @@ def regrade_ctx():
     pw = coast_base_classes(pa) == 0
     net = (np.abs(pa - np.array([63, 143, 184], np.float32)).sum(-1) < 22) & pw                    # open sea beyond 90 m
     net |= np.asarray(Image.fromarray((pw * 255).astype(np.uint8)).filter(ImageFilter.MinFilter(7))) > 0   # cores of wide water bodies
+    if os.environ.get('AI_WATER_ALL'): net |= pw      # every water body the overview shows, ponds too (the expansion: tiles of one pond drew different water, calm beside surf)
     for _ in range(4000):
         g = net.copy(); g[1:] |= net[:-1]; g[:-1] |= net[1:]; g[:, 1:] |= net[:, :-1]; g[:, :-1] |= net[:, 1:]; g &= pw
         if (g == net).all(): break

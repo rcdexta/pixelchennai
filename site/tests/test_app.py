@@ -205,7 +205,185 @@ def test_visitor_counts_are_counted_once_per_window_and_survive_a_slow_database(
     assert m.heartbeat(m.PresenceIn(sid="browser-0001")) == {"total": 7, "live": 3}  # the last counts stand
 
 
+@pytest.mark.parametrize("count_fails", [False, True])
+def test_heartbeat_commits_before_counting_and_restores_the_pooled_connection(
+    monkeypatch: pytest.MonkeyPatch, count_fails: bool
+) -> None:
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from app import map as m
+
+    committed = set()
+    cached = {"total": 7, "live": 3}
+
+    class Conn:
+        autocommit = False
+
+        def execute(self, _sql: str, params: tuple[str]) -> None:
+            if self.autocommit:  # another connection can see the write before this connection goes back to the pool
+                committed.add(params[0])
+
+    conn = Conn()
+
+    def counts(_: Conn) -> dict[str, int]:
+        assert SID in committed, "visitor row must already be committed before counting"
+        if count_fails:
+            raise TimeoutError("count is slow")
+        return {"total": 8, "live": 4}
+
+    monkeypatch.setattr(m, "pool", SimpleNamespace(connection=lambda **_: nullcontext(conn)))
+    monkeypatch.setattr(m, "_counts", counts)
+    monkeypatch.setattr(m, "_presence", (0.0, cached if count_fails else None))
+    if count_fails:
+        assert m.heartbeat(m.PresenceIn(sid=SID)) == cached
+    else:
+        assert m.heartbeat(m.PresenceIn(sid=SID)) == {"total": 8, "live": 4}
+    assert committed == {SID}
+    assert conn.autocommit is False
+
+
 def test_www_goes_to_the_bare_domain_keeping_the_path_and_query() -> None:
     r = client.get("/?lat=13.05&lng=80.27", headers={"host": "www.pixelchennai.com"}, follow_redirects=False)
     assert r.status_code == 301
     assert r.headers["location"] == "https://pixelchennai.com/?lat=13.05&lng=80.27"
+
+
+# ---------------------------------------------------------------- "My reports": POST /api/issues/mine
+
+OTHER = "browser-someone-else"
+
+
+class Reports:
+    """A stand-in database for "My reports": each browser's reports as the query returns them (newest first), found by
+    the hash, the map and the limit the route asks with."""
+
+    def __init__(self, held: dict[tuple[str, str], list[dict[str, Any]]]) -> None:
+        self.held, self.asked = held, []
+
+    def connection(self, **_: Any) -> "Reports":
+        return self
+
+    def __enter__(self) -> "Reports":
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        return None
+
+    def execute(self, sql: str, params: tuple[str, str, int]) -> "Reports":
+        self.asked.append((sql, params))
+        return self
+
+    def fetchall(self) -> list[dict[str, Any]]:
+        browser, map_, limit = self.asked[-1][1]
+        return [dict(r) for r in self.held.get((browser, map_), [])][:limit]
+
+
+def flagged(n: int, note: str, outcome: str | None = None) -> dict[str, Any]:
+    """One report as the query returns it: with its redraws row when the map has looked at it, and nulls when not."""
+    from datetime import UTC, datetime, timedelta, timezone
+
+    ist = timezone(timedelta(hours=5, minutes=30))
+    row = {"id": f"00000000-0000-0000-0000-{n:012d}", "n": n, "x": 5000.0, "y": 6000.0, "kind": "Seam", "note": note}
+    row |= {"at": datetime(2026, 11, 19, 22, 10, 5, tzinfo=ist), "outcome": outcome, "what": None, "done_at": None}
+    row |= {"x0": None, "y0": None, "x1": None, "y1": None}
+    if outcome:
+        done = None if outcome == "working" else datetime(2026, 11, 19, 16, 55, tzinfo=UTC)
+        row |= {"what": "" if outcome == "working" else "A hard line.", "done_at": done, "x0": 4096, "y0": 5120, "x1": 6144, "y1": 7168}
+    return row
+
+
+def mine(sid: str, map_: str = "x6") -> Any:
+    return client.post(f"/api/issues/mine?map={map_}", json={"sid": sid})
+
+
+def test_a_browser_is_shown_its_own_reports_and_nobody_elses(monkeypatch: pytest.MonkeyPatch) -> None:
+    from app import map as m
+
+    db = Reports({(m._hash(SID), "x6"): [flagged(2, "mine, later"), flagged(1, "mine")], (m._hash(OTHER), "x6"): [flagged(3, "theirs")]})
+    monkeypatch.setattr(m, "pool", db)
+    r = mine(SID)
+    assert r.status_code == 200 and [x["note"] for x in r.json()] == ["mine, later", "mine"]
+    assert r.headers["cache-control"] == "no-store"  # no browser, proxy or CDN keeps one browser's list
+    sql, params = db.asked[-1]
+    assert params == (m._hash(SID), "x6", 50) and SID not in sql  # asked by the hash the reports table holds
+    assert "r.sid_hash = %s" in sql and "ORDER BY r.created_at DESC LIMIT %s" in sql
+    assert [x["note"] for x in mine(OTHER).json()] == ["theirs"]
+    assert mine(SID, "x").json() == []  # each map's reports are its own
+
+
+def test_a_browser_that_flagged_nothing_gets_an_empty_list_not_an_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    from app import map as m
+
+    monkeypatch.setattr(m, "pool", Reports({(m._hash(SID), "x6"): [flagged(1, "mine")]}))
+    r = mine("browser-never-seen")
+    assert r.status_code == 200 and r.json() == [] and r.headers["cache-control"] == "no-store"
+
+
+def test_each_report_says_what_became_of_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    from app import map as m
+
+    outcomes = [None, "working", "redrawn", "no_fault", "skipped", "failed"]
+    monkeypatch.setattr(m, "pool", Reports({(m._hash(SID), "x6"): [flagged(n, "", o) for n, o in enumerate(outcomes)]}))
+    got = mine(SID).json()
+    assert [x["outcome"] for x in got] == ["waiting", "working", "redrawn", "no_fault", "skipped", "failed"]
+    waiting, working, redrawn = got[0], got[1], got[2]
+    assert waiting == {
+        "id": "00000000-0000-0000-0000-000000000000", "n": 0, "x": 5000.0, "y": 6000.0, "kind": "Seam", "note": "",
+        "at": "2026-11-19T16:40:05Z", "outcome": "waiting", "what": None, "done_at": None, "x0": None, "y0": None, "x1": None, "y1": None,
+    }  # fmt: skip
+    assert working["done_at"] is None and working["what"] == ""
+    assert redrawn["what"] == "A hard line." and redrawn["done_at"] == "2026-11-19T16:55:00Z"  # times are UTC, whatever zone they came in
+    assert [redrawn[k] for k in ("x0", "y0", "x1", "y1")] == [4096, 5120, 6144, 7168]
+
+
+def test_a_browser_is_shown_at_most_fifty_of_its_reports(monkeypatch: pytest.MonkeyPatch) -> None:
+    from app import map as m
+
+    monkeypatch.setattr(m, "pool", Reports({(m._hash(SID), "x6"): [flagged(n, "") for n in range(60, 0, -1)]}))
+    got = mine(SID).json()
+    assert len(got) == 50 and got[0]["n"] == 60  # the newest fifty
+
+
+def test_a_browser_id_that_does_not_fit_is_refused_before_any_query(monkeypatch: pytest.MonkeyPatch) -> None:
+    from app import map as m
+
+    db = Reports({})
+    monkeypatch.setattr(m, "pool", db)
+    for body in ({"sid": "short"}, {"sid": "has spaces and 'quotes'"}, {"sid": "x" * 65}, {}):
+        r = client.post("/api/issues/mine?map=x6", json=body)
+        assert r.status_code == 400 and r.json()["error"]["code"] == "bad_request", body
+    assert client.post("/api/issues/mine?map=nowhere", json={"sid": SID}).status_code == 400
+    assert db.asked == []
+
+
+def test_the_browser_id_is_never_taken_from_the_address_and_no_route_lists_everyones_reports() -> None:
+    assert client.get(f"/api/issues/mine?sid={SID}").status_code == 404  # in an address it would land in logs and caches
+    assert client.post(f"/api/issues/mine?sid={SID}", json={}).status_code == 400
+    assert client.get("/api/issues").status_code == 404  # the public list an earlier release removed stays removed
+
+
+def test_the_coarsest_tiles_get_their_address_at_once() -> None:
+    """Every page load creates one tile at each coarse level of both layers, and the viewer works out each one's address.
+    A whole-map tile covers billions of 4096-pixel cells, most beyond the map's edge: until 1 Dec 2026 the address code
+    scanned them all, which held the page for seconds on each load (taps waited up to 5 s on phones)."""
+    import json
+    import time
+
+    import quickjs
+
+    from app import tile_proof
+
+    page = tile_proof.ViewerScript()
+    page.feed((Path("web") / "index.html").read_text(encoding="utf-8"))
+    js = (Path("web") / "public" / "viewer.js").read_text(encoding="utf-8")
+    ctx = quickjs.Context()
+    ctx.set("DATASET", json.dumps(page.dataset))
+    ctx.eval(tile_proof.TILE_SOURCE)
+    ctx.eval(js[js.index("const CFG = Object.assign(") : js.index("const v = window.viewer =")])
+    ctx.set_time_limit(5)  # the old code runs far longer: QuickJS stops it with an error
+    t0 = time.monotonic()
+    for layer, top in (("ai", 20), ("base", 19)):
+        for shift in range(top + 1):  # level `top` (street) down to 0 (the whole map in one tile)
+            assert "?v=" in ctx.eval(f'tileUrl("{layer}", {shift}, 0, 0)')
+    assert time.monotonic() - t0 < 1.0

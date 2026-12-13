@@ -36,6 +36,7 @@ CASES: dict[str, list[tuple[str, list[str], bool]]] = {
         ("Marina", ["street", "Marina Beach Road"], False),
         ("Alwarpet", ["area", "Alwarpet"], False),
         ("Gajendra Circle", ["poi", "Gajendra Circle"], True),
+        ("Tambaram", ["area", "Tambaram"], True),  # outside the map until the city grew south-west: now a locality on it
     ],
     "coordinates": [
         ("13.0500, 80.2824", ["coord", "13.05000, 80.28240"], True),
@@ -43,7 +44,6 @@ CASES: dict[str, list[tuple[str, list[str], bool]]] = {
     ],
     "outside": [
         ("12.5000, 79.5000", ["outside", ""], True),
-        ("Tambaram", ["outside", "Tambaram"], True),
         ("Vandalur Zoo", ["outside", "Vandalur Zoo"], True),
     ],
     "forgiving": [

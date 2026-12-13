@@ -18,10 +18,12 @@ from starlette.types import Receive, Scope, Send
 
 from . import log, memories, search
 from .db import pool
+from .flights.api import router as flights_router
 from .map import patches, stop_reading
 from .map import router as map_router
 from .memories import router as memories_router
 from .search import router as search_router
+from .tile_proof import router as tile_proof_router
 
 UI = Path("web/dist")
 mimetypes.add_type("application/xml", ".dzi")  # the map's tile descriptors
@@ -137,6 +139,8 @@ def health() -> dict[str, str]:
 app.include_router(map_router)
 app.include_router(memories_router)  # memories pinned to the map (app/memories.py)
 app.include_router(search_router)  # the page's own search, run on the server for its check (app/search.py)
+app.include_router(tile_proof_router)
+app.include_router(flights_router)  # live flights over the airport (app/flights)
 
 
 # Only for agent.cloud's conformance suite: an error and a slow request, to prove logging and graceful shutdown.

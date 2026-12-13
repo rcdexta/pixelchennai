@@ -432,6 +432,33 @@ wheels = [
 ]
 
 [[package]]
+name = "isometric-chennai"
+version = "0.1.0"
+source = { editable = "." }
+dependencies = [
+    { name = "google-genai" },
+    { name = "numpy" },
+    { name = "overturemaps" },
+    { name = "pillow" },
+    { name = "pyproj" },
+    { name = "rasterio" },
+    { name = "requests" },
+    { name = "shapely" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "google-genai", specifier = ">=3.0.0" },
+    { name = "numpy", specifier = ">=2.5.4" },
+    { name = "overturemaps", specifier = ">=2.1.0" },
+    { name = "pillow", specifier = ">=13.0.0" },
+    { name = "pyproj", specifier = ">=3.8.0" },
+    { name = "rasterio", specifier = ">=1.5.2" },
+    { name = "requests", specifier = ">=2.34.2" },
+    { name = "shapely", specifier = ">=2.2.0" },
+]
+
+[[package]]
 name = "numpy"
 version = "2.5.4"
 source = { registry = "https://pypi.org/simple" }
@@ -610,33 +637,6 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/fc/96/d6b82e8b8c06ad143b66b12e0b31051e4bf489b4fabca1f390a14fe1ebde/pillow-13.0.0-cp315-cp315t-win32.whl", hash = "sha256:c50c80e3591e5cf9a8dfa6007d4f10732f02e32263850999286e56ccd650cfb2", size = 6517200, upload-time = "2026-10-16T22:17:42.886Z" },
     { url = "https://files.pythonhosted.org/packages/60/d4/0062e6005e9b270b165015aafd343364ac378ec5a685431ea42baad33357/pillow-13.0.0-cp315-cp315t-win_amd64.whl", hash = "sha256:adb3c2124c68e480f4632d06cb7caa3b48a51678475f483b4edb1c6dee29ea43", size = 7287488, upload-time = "2026-10-16T22:17:45.56Z" },
     { url = "https://files.pythonhosted.org/packages/e4/81/b8eb349746be7bce47dd95337c6634e84910af91b59aaa9159c034c614fa/pillow-13.0.0-cp315-cp315t-win_arm64.whl", hash = "sha256:4a25756244bdcce3b50580baadf320fa48297f0eeb8e114ba64139a40d4d0fc8", size = 2698073, upload-time = "2026-10-16T22:17:47.556Z" },
-]
-
-[[package]]
-name = "pixelchennai"
-version = "0.1.0"
-source = { virtual = "." }
-dependencies = [
-    { name = "google-genai" },
-    { name = "numpy" },
-    { name = "overturemaps" },
-    { name = "pillow" },
-    { name = "pyproj" },
-    { name = "rasterio" },
-    { name = "requests" },
-    { name = "shapely" },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "google-genai", specifier = ">=3.0.0" },
-    { name = "numpy", specifier = ">=2.5.4" },
-    { name = "overturemaps", specifier = ">=2.1.0" },
-    { name = "pillow", specifier = ">=13.0.0" },
-    { name = "pyproj", specifier = ">=3.8.0" },
-    { name = "rasterio", specifier = ">=1.5.2" },
-    { name = "requests", specifier = ">=2.34.2" },
-    { name = "shapely", specifier = ">=2.2.0" },
 ]
 
 [[package]]

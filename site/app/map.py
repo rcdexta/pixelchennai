@@ -7,6 +7,7 @@ import os
 import re
 import threading
 import time
+from datetime import UTC, datetime
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Query, Request
@@ -113,8 +114,13 @@ def heartbeat(body: PresenceIn) -> dict[str, int]:
     """Say this browser is on the map now. Answers the visitor counts: in all, and on the map now."""
     try:
         with pool.connection(timeout=_wait()) as conn:
-            conn.execute("INSERT INTO visitors (sid) VALUES (%s) ON CONFLICT (sid) DO UPDATE SET last_seen = now()", (body.sid,))
-            return _counts(conn)
+            # Release the visitor's row lock at the end of the upsert, not after a count and a separate COMMIT.
+            conn.autocommit = True
+            try:
+                conn.execute("INSERT INTO visitors (sid) VALUES (%s) ON CONFLICT (sid) DO UPDATE SET last_seen = now()", (body.sid,))
+                return _counts(conn)
+            finally:
+                conn.autocommit = False
     except Exception as e:  # noqa: BLE001 - a missed heartbeat is made up by the next, thirty seconds on
         return _last_counts(e)
 
@@ -174,6 +180,33 @@ def take_back(id: str, body: TakeBack) -> Response:  # noqa: A002 - the path's o
         return JSONResponse({"error": {"code": "not_found", "message": "No report of this browser's by that id."}}, 404)
     log.event("report.taken_back", f"report:{id}")
     return JSONResponse({"deleted": id})
+
+
+MINE = 50  # how many of its own reports one browser is shown
+
+
+def _utc(at: datetime | None) -> str | None:
+    """A moment as the page's Date reads it, in UTC."""
+    return at.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ") if at else None
+
+
+@router.post("/api/issues/mine")
+def mine(body: TakeBack, map_: Annotated[MapName, Query(alias="map")] = "x") -> Response:
+    """This browser's own reports on a map and what became of each, newest first (up to 50); never anyone else's. The
+    id comes in the body, so it stays out of addresses and logs, and an id that flagged nothing answers an empty list.
+    Each has the report (id, n, x, y, kind, note, at) and its outcome: waiting (not looked at yet), working, redrawn,
+    no_fault, skipped (left for a person) or failed; with what the map saw, when it finished (done_at) and the square
+    it looked at (x0, y0, x1, y1, AI-layer pixels), all null while it waits. Times are UTC."""
+    with pool.connection() as conn:
+        rows = conn.execute(
+            "SELECT r.id::text AS id, r.n, r.x, r.y, r.kind, r.note, r.created_at AS at, "
+            "d.status AS outcome, d.what, d.done_at, d.x0, d.y0, d.x1, d.y1 "
+            "FROM reports r LEFT JOIN redraws d ON d.report_id = r.id "
+            "WHERE r.sid_hash = %s AND r.map = %s ORDER BY r.created_at DESC LIMIT %s",
+            (_hash(body.sid), map_, MINE),
+        ).fetchall()
+    out = [r | {"outcome": r["outcome"] or "waiting", "at": _utc(r["at"]), "done_at": _utc(r["done_at"])} for r in rows]
+    return JSONResponse(out, headers={"Cache-Control": "no-store"})
 
 
 # ---------------------------------------------------------------- self-repair (app/redraw.py)

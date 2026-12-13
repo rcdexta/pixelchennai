@@ -92,6 +92,14 @@ name = "The locator shows the current view and flies where it's clicked"
 id = "map.zoom-tools"
 name = "The zoom and full-screen tools move the map"
 
+[[feature.part]]
+id = "map.raised-flyovers"
+name = "Zoomed in, flyovers stand on piers in both the AI art and the plain drawing"
+
+[[feature.part]]
+id = "map.refresh-redrawn-tiles"
+name = "After a partial redraw, both layers fetch tiles again in the redrawn areas while untouched tiles keep their cached addresses"
+
 [[feature]]
 id = "labels"
 stage = "look"
@@ -273,7 +281,7 @@ try = [
   { do = "Type 13.0500, 80.2824 and press Enter", see = "The map flies to that spot and marks it" },
   { do = "Type coordinates outside Chennai", see = "“Outside this map”, with the area it covers" },
   { do = "Type “Conran Smith Road”", see = "Conron Smith Road, as OpenStreetMap spells it" },
-  { do = "Type “Tambaram”", see = "“Outside this map” first, then the Tambaram Sanatorium stops the map does show" },
+  { do = "Type “Vandalur Zoo”", see = "“Outside this map” first" },
 ]
 
 [[feature.part]]
@@ -286,7 +294,7 @@ name = "Search goes to a latitude and longitude on the map"
 
 [[feature.part]]
 id = "search.outside"
-name = "Coordinates outside the map say so, and so do Tambaram and Vandalur Zoo"
+name = "Coordinates outside the map say so, and so does Vandalur Zoo"
 
 [[feature.part]]   # proven by agentcloud.toml's smoke check, which runs the page's own search (app/search.py)
 id = "search.forgiving"

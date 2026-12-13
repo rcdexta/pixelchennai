@@ -1,5 +1,5 @@
 // Flag a fault on the map: "Report", click the spot, say what's wrong. It only accepts reports: no count and no list of
-// earlier ones is shown. The server (serve.py locally, /api/issues on the app) saves them in AI-layer pixels.
+// other people's is shown (a browser's own are myreports.js's). The server (serve.py locally, /api/issues on the app) saves them in AI-layer pixels.
 (() => {
   const KINDS = ['Seam', 'Sea', 'Wrong place', 'Looks off', 'Other'];       // the names the server knows; shown in the page's language
   const t = window.icT || (k => ({ report: 'Report', done: 'Done', repTip: 'Flag a fault on the map (R)', repHint: 'Click any spot that looks wrong · R toggles · Esc stops', repAsk: "What's wrong here?",
@@ -21,7 +21,7 @@
   #rep-pop textarea { width: 100%; box-sizing: border-box; height: 54px; font: inherit; background: #1d1b19; color: #f1e8d2; border: 1px solid #4a4540; border-radius: 4px; padding: 5px; resize: vertical; }
   #rep-pop .row { display: flex; justify-content: flex-end; gap: 6px; margin-top: 6px; }
   </style>`);
-  document.body.insertAdjacentHTML('beforeend', `<div id="rep-hint" class="hud">${t('repHint')}</div><div id="rep-pop"></div>`);
+  document.body.insertAdjacentHTML('beforeend', `<div id="rep-hint" class="hud"><span>${t('repHint')}</span></div><div id="rep-pop"></div>`);
   const v = window.viewer, map = document.getElementById('map'), hint = document.getElementById('rep-hint'), pop = document.getElementById('rep-pop');
   const tb = document.querySelector('[data-tool="report"]');                      // the new viewer's toolbar, when present
   const btn = tb || Object.assign(document.createElement('button'), { id: 'rep-btn' });
@@ -35,10 +35,10 @@
   const label = () => {
     if (tb) { tb.setAttribute('aria-pressed', on); tb.querySelector('.lbl').textContent = t(on ? 'done' : 'report'); tb.title = t('repTip'); return; }
     btn.textContent = on ? 'Done reporting' : 'Report issue'; btn.classList.toggle('on', on); };
-  const HINT = hint.textContent;
+  const words = hint.firstChild, HINT = words.textContent;      // the hint's words; "My reports" sits beside them (myreports.js)
   let sayT = 0;
-  const say = msg => { hint.textContent = msg; clearTimeout(sayT); sayT = setTimeout(() => { hint.textContent = HINT; }, 2600); };
-  const setOn = x => { on = x; map.classList.toggle('reporting', on); hint.style.display = on ? 'block' : 'none'; if (!on) close(); label(); };
+  const say = msg => { words.textContent = msg; clearTimeout(sayT); sayT = setTimeout(() => { words.textContent = HINT; }, 2600); };
+  const setOn = x => { on = x; map.classList.toggle('reporting', on); hint.style.display = on ? 'block' : 'none'; if (!on) close(); label(); if (on) asked(); };
   btn.onclick = () => setOn(!on);
 
   function pinEl(text, cls, at) {
@@ -67,6 +67,20 @@
     const r = await fetch('/api/issues' + Q, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
     if (!r.ok) { const e = await r.json().catch(() => null); say((e && e.error && e.error.message) || t('repFail')); return; }
     close(); say(t('repThanks'));
+    try { localStorage.setItem('ic-reported', '1'); } catch {}
+    mine();
+  }
+  // "My reports": what became of this browser's own reports (myreports.js). Only a browser that has reported loads it,
+  // some seconds after the map opens, and it asks the server once; nobody else's visit carries it.
+  let mineJs = false;
+  function asked() {                 // a browser that reported before this list existed has no mark: the first time it switches Report on, ask once
+    try { if (localStorage.getItem('ic-reported') || localStorage.getItem('ic-asked')) return; localStorage.setItem('ic-asked', '1'); } catch { return; }
+    mine();
+  }
+  function mine() {
+    if (window.icMine) return window.icMine();
+    if (mineJs) return;
+    mineJs = true; document.head.appendChild(Object.assign(document.createElement('script'), { src: '/myreports.js?v=1' })).dataset.q = Q;
   }
   pop.addEventListener('click', e => {
     const b = e.target.closest('button'); if (!b) return;
@@ -87,6 +101,9 @@
     if (e.key === 'r') setOn(!on);
     if (e.key === 'Escape') { if (pop.style.display === 'block') close(); else if (on) setOn(false); }
   });
-  const start = () => { label(); armed = true; if (tb) tb.hidden = false; };   // the page takes reports and lists none
+  const start = () => {                                                         // the page takes reports, and lists only this browser's own
+    label(); armed = true; if (tb) tb.hidden = false;
+    try { if (localStorage.getItem('ic-reported')) setTimeout(() => (window.requestIdleCallback || setTimeout)(mine), 3000); } catch {}
+  };
   if (v.world.getItemCount()) start(); else v.addOnceHandler('open', start);
 })();

@@ -2,6 +2,8 @@
 
 usage: uv run python render.py [--scale 4] [--bbox W,S,E,N] [--out out]
        [--data DIR] [--region region.geojson] [--align old/meta.json]   (expansion: corridor outline, grid aligned to an old render)
+       [--flyovers]   (prototype, off by default: bridge roads drawn raised on decks with ramps, piers and a shadow)
+       [--metro]      (sample, off by default: the elevated metro: viaduct on single piers, stations, a train here and there)
 writes OUT/chunks/{cx}_{cy}.png and OUT/meta.json
 """
 import argparse, hashlib, json, math, multiprocessing, os, random, re
@@ -20,6 +22,8 @@ ap.add_argument('--procs', type=int, default=14)
 ap.add_argument('--data', default='data')
 ap.add_argument('--region', help='GeoJSON outline to render instead of the bbox')
 ap.add_argument('--align', help='meta.json of an earlier render; snap the canvas so its AI tile grid lines up')
+ap.add_argument('--flyovers', action='store_true', help='draw bridge roads raised: decks, ramps, piers and a ground shadow (prototype)')
+ap.add_argument('--metro', action='store_true', help='draw the elevated metro: viaduct, piers, stations and trains (sample)')
 A = ap.parse_args()
 
 S = A.scale                     # px per ground metre
@@ -81,6 +85,16 @@ ROAD_W = {'motorway': 16, 'trunk': 16, 'primary': 14, 'secondary': 11, 'tertiary
           'trunk_link': 8, 'primary_link': 7, 'secondary_link': 6}
 MAJOR = {'motorway', 'trunk', 'primary', 'secondary', 'tertiary', 'motorway_link', 'trunk_link', 'primary_link', 'secondary_link'}
 PATHS = {'footway', 'path', 'cycleway', 'steps', 'track'}
+# --flyovers: deck height per bridge layer, longest ramp, girder depth, parapet height, pier spacing (m). A chain of bridge ways stays on
+# the ground when it is shorter than FLY_MIN (a culvert) or when WET or more of its length is over water (a river or canal bridge).
+# Below LOW a deck stands on a solid wall, above it on piers.
+DECK, RAMP, GIRDER, PARAPET, PIER_GAP, FLY_MIN, WET, LOW = 6.0, 90.0, 1.4, 1.0, 24.0, 80.0, 0.12, 3.4
+CONCRETE, PIER = C('#d6d0c2'), C('#b9b3a5')
+# --metro: rail level over the ground, clearance over a road deck or a lower line, the viaduct's half-width beyond a track's centre,
+# its girder depth, pier spacing, station length, a platform's width beyond the tracks, concourse depth under the rails, the height
+# of the platform level's walls, the rise of the roof's vault (m) and the steepest grade. No trains: the viewer draws them moving.
+RAIL, CLEAR, TRACK, BOX, SPAN, STATION, PLATFORM, CONCOURSE, HALL, VAULT, GRADE = 12.0, 7.5, 2.4, 2.0, 28.0, 140.0, 5.0, 6.5, 4.2, 3.2, 0.04
+TRACKBED, RAILS, METRO_BLUE, METRO_GLASS, METRO_ROOF = C('#c4beb0'), C('#6e6a63'), C('#2f6db3'), C('#6f8296'), C('#c9d2da')
 
 WALLS = [('#f3ead6', 6), ('#f4dcc0', 4), ('#ead0ae', 3), ('#f2d684', 3), ('#cfe4c9', 2), ('#c3d9ea', 2),
          ('#efc6c4', 2), ('#e2d6ee', 1), ('#f2bf96', 2), ('#fbfaf5', 4), ('#d9d4cc', 3), ('#bfe0dc', 1)]
@@ -132,8 +146,131 @@ def land_kind(t):
     if a in ('school', 'university', 'college', 'hospital') or u == 'college': return 'campus'
     return u if u in LAND else None
 
+def deck_level(t):
+    """--flyovers: how many levels above the ground a road runs (0 = on the ground)"""
+    if not A.flyovers or t.get('bridge', 'no') == 'no': return 0
+    try: return max(1, int(t.get('layer', 1)))
+    except ValueError: return 1
+
+def pkey(p): return (round(p[0], 2), round(p[1], 2))             # the data has no node ids: ways meet where coordinates match
+
+def raise_roads(roads, water):
+    """--flyovers: find the flyovers and give their roads a height per vertex: r['z'], along r['deck'] (the line cut into short pieces).
+    A flyover is a chain of joined bridge ways. Nothing beyond the chain is raised: at each free end the deck comes down to the ground
+    inside the chain, over min(RAMP, 30% of the chain). Where two levels meet, the lower deck climbs to the higher one."""
+    ends, touch = {}, {}
+    for r in roads:
+        c = r['line'].coords if r['lay'] else ()
+        for p in c[:1] + c[-1:]: ends.setdefault(pkey(p), []).append(r)
+        for p in c: touch.setdefault(pkey(p), []).append(r)
+    wt, rt = shapely.STRtree(water), shapely.STRtree([r['line'] for r in roads])
+    seen, span = set(), {}
+    for r in roads:                                            # one chain of joined bridge ways at a time
+        if not r['lay'] or id(r) in seen: continue
+        chain, todo = [], [r]
+        while todo:
+            a = todo.pop()
+            if id(a) in seen: continue
+            seen.add(id(a)); chain.append(a)
+            todo += [b for p in a['line'].coords for b in touch[pkey(p)]]
+        g = unary_union([a['line'] for a in chain])
+        wet = g.intersection(unary_union(wt.geometries.take(wt.query(g, predicate='intersects')))).length >= WET * g.length
+        if wet:                                                # still a flyover if a layer 2 part of it crosses over another road
+            own = {id(a) for a in chain}
+            wet = not any(id(roads[j]) not in own for a in chain if a['lay'] > 1 for j in rt.query(a['line'], predicate='crosses'))
+        for a in chain: a['lay'] *= not (wet or g.length < FLY_MIN); span[id(a)] = g.length
+    up = [r for r in roads if r['lay']]
+    for r in up:
+        r['deck'] = shapely.segmentize(r['line'], 6.0); r['z'] = [DECK * r['lay']] * len(r['deck'].coords)
+    def walk(r, p):                                            # r's deck vertices from its end at p, each with the distance run so far
+        c = r['deck'].coords; order = range(len(c)) if pkey(c[0]) == pkey(p) else range(len(c) - 1, -1, -1)
+        d, prev = 0.0, c[order[0]]
+        for i in order: d += math.dist(prev, c[i]); prev = c[i]; yield i, d
+    todo = [(c[a], c[b], DECK * r['lay'], r) for r in up if r['lay'] > 1 for c in [r['deck'].coords] for a, b in ((0, 1), (-1, -2))]
+    while todo:                                                # (end point, the point before it, height there, the road it ends)
+        p, q, h, src = todo.pop()
+        ux, uy = p[0] - q[0], p[1] - q[1]
+        for r in ends[pkey(p)]:
+            if r is src or not r['lay']: continue
+            c = r['deck'].coords; a, b = (c[0], c[1]) if pkey(c[0]) == pkey(p) else (c[-1], c[-2])
+            vx, vy = b[0] - a[0], b[1] - a[1]
+            if ux * vx + uy * vy < 0.85 * math.hypot(ux, uy) * math.hypot(vx, vy): continue   # only a deck that carries straight on, within about 30 degrees
+            for i, d in walk(r, p):
+                zi = h - d * DECK / RAMP; grew = zi > r['z'][i] + 1e-6
+                if grew: r['z'][i] = zi
+            if grew: todo.append((c[i], c[i - 1] if i else c[1], zi, r))                # still above the far end: the climb carries on along the next deck
+    fall = {id(r): [1.0] * len(r['z']) for r in up}            # how much of its height each vertex keeps
+    for r in up:
+        D = min(RAMP, 0.3 * span[id(r)])
+        for p in r['line'].coords[:1] + r['line'].coords[-1:]:
+            if any(b['lay'] and b is not r for b in touch[pkey(p)]): continue           # joins another deck here: keeps its height
+            path, a, run = [], r, 0.0                          # a free end. The ramp runs on through plain joints, never past a fork
+            while True:
+                path.append((a, p)); run += a['line'].length
+                c = a['line'].coords; p = c[-1] if pkey(c[0]) == pkey(p) else c[0]
+                nxt = [b for b in touch[pkey(p)] if b['lay'] and b is not a]
+                if run >= D or len(nxt) != 1 or all(b is not nxt[0] for b in ends[pkey(p)]): break
+                a = nxt[0]
+            d0 = 0.0
+            for a, p in path:
+                for i, d in walk(a, p): fall[id(a)][i] = min(fall[id(a)][i], (d0 + d) / min(D, run))
+                d0 += a['line'].length
+    for r in up:
+        c = r['deck'].coords; r['z'] = [z * f for z, f in zip(r['z'], fall[id(r)])]
+        r['cum'] = np.cumsum([0.0] + [math.dist(a, b) for a, b in zip(c, c[1:])])
+
+def zat(r, p): return float(np.interp(r['deck'].project(p), r['cum'], r['z']))        # height of a raised road or track at a point on it
+
+def ease(ways, ends, grade):
+    """no height falls away from a higher neighbour faster than grade, along a way and on through its joints
+    (grade < 0: no height rises away from a lower neighbour faster)"""
+    s, g, todo = (1 if grade > 0 else -1), abs(grade), list(ways)
+    while todo:
+        w = todo.pop(); c, z = w['deck'].coords, w['z']
+        for i, j in [(i, i - 1) for i in range(1, len(c))] + [(i, i + 1) for i in range(len(c) - 2, -1, -1)]:
+            z[i] = s * max(s * z[i], s * z[j] - g * math.dist(c[i], c[j]))
+        for k in (0, -1):
+            for b in ends[pkey(c[k])]:
+                kb = 0 if pkey(b['deck'].coords[0]) == pkey(c[k]) else -1
+                if s * b['z'][kb] < s * z[k] - 1e-6: b['z'][kb] = z[k]; todo.append(b)
+
+def station_block(poly, tags, stops):
+    """--metro: is this the mapped building of a station that is drawn on the viaduct? It stays, as the concourse under the platforms."""
+    return tags.get('building') in ('train_station', 'transportation') and any(poly.distance(s) < 10 for s in stops)
+
+def raise_metro(ways, stops, roads):
+    """--metro: heights for the elevated metro tracks ('deck', 'z', 'cum', as for a raised road). Rail level is RAIL over the ground.
+    A track climbs to pass CLEAR over a raised road, and over the tracks of a line of a lower layer where two lines share a station
+    or cross (the layer tags are too uneven to give heights themselves). It comes down to the ground only where its viaduct ends
+    at a tunnel mouth or at tracks on the ground. Returns the elevated tracks."""
+    up, ends, rank = [w for w in ways if w['up']], {}, {'': 0}
+    low = {pkey(p) for w in ways if not w['up'] for p in w['line'].coords}
+    for w in up:                                               # the track in 6 m pieces, a mapped jog eased over 12 m either way (the ends stay)
+        xy = shapely.get_coordinates(shapely.segmentize(w['line'], 6.0)); r = np.minimum(2, np.minimum(np.arange(len(xy)), np.arange(len(xy))[::-1]))
+        w['deck'] = LineString([xy[i - k:i + k + 1].mean(0) for i, k in enumerate(r)]); c = w['deck'].coords
+        w['cum'] = np.cumsum([0.0] + [math.dist(a, b) for a, b in zip(c, c[1:])]); w['z'], w['on'] = [RAIL] * len(c), [0.0] * len(c)
+        w['poly'] = w['line'].buffer(TRACK); w['stops'] = [s for s in map(Point, stops) if w['line'].distance(s) < 0.5]
+        for p in (c[0], c[-1]): ends.setdefault(pkey(p), []).append(w)
+        if w['name']: rank[w['name']] = max(rank.get(w['name'], 0), w['lay'])
+    under = [r for r in roads if r['z']]
+    for n in sorted(set(rank.values())):                       # the lines from the lowest layer up
+        tree = shapely.STRtree([r['poly'] for r in under])
+        for w in up:
+            pts = shapely.points(w['deck'].coords) if rank[w['name']] == n else []
+            for i, j in zip(*tree.query(pts, predicate='dwithin', distance=TRACK)) if len(pts) else ():
+                h = zat(under[j], pts[i]); w['z'][i] = max(w['z'][i], h + CLEAR)
+                if 'on' in under[j]: w['on'][i] = max(w['on'][i], h)            # a lower line right under this track
+        ease(up, ends, GRADE)
+        under += [w for w in up if w['name'] and rank[w['name']] == n]
+    for w in up:
+        c = w['deck'].coords
+        for k in (0, -1):
+            if pkey(c[k]) in low: w['z'][k] = 0.0
+    ease(up, ends, -1.25 * GRADE)
+    return up
+
 def load():
-    D = {k: [] for k in ('buildings', 'ground', 'water', 'roads', 'rails', 'paths', 'coast', 'trees', 'tree_rows', 'worship', 'places', 'runway_lines')}
+    D = {k: [] for k in ('buildings', 'ground', 'water', 'roads', 'rails', 'paths', 'coast', 'trees', 'tree_rows', 'worship', 'places', 'runway_lines', 'metro', 'stops')}
     clip = WORLD.buffer(300)
     hgt = json.load(open(f'{A.data}/heights.json')) if os.path.exists(f'{A.data}/heights.json') else {}   # Google 2.5D, calibrated
     for e in json.load(open(f'{A.data}/buildings.json'))['elements']:
@@ -167,6 +304,8 @@ def load():
                 if not clip.contains(Point(pt)): continue
                 if t.get('natural') == 'tree': D['trees'].append(pt)
                 elif t.get('place') and t.get('name'): D['places'].append((t.get('name:en', t['name']), pt))
+                elif A.metro and t.get('public_transport') == 'stop_position' and (t.get('subway') == 'yes' or t.get('station') == 'subway' or t.get('network', '').startswith('Chennai Metro')):
+                    D['stops'].append(pt)                       # where a metro train stops: the middle of a platform
                 continue
             if e['type'] == 'way':
                 if len(e.get('geometry', [])) < 2: continue
@@ -175,7 +314,7 @@ def load():
                 hw = t.get('highway')
                 if t.get('natural') == 'coastline': D['coast'].append(line); continue
                 if hw in ROAD_W:
-                    D['roads'].append(dict(cls=hw, line=line, w=ROAD_W[hw], oneway=t.get('oneway') == 'yes')); continue
+                    D['roads'].append(dict(cls=hw, line=line, w=ROAD_W[hw], oneway=t.get('oneway') == 'yes', lay=deck_level(t), z=None)); continue
                 if hw in PATHS: D['paths'].append(line); continue
                 if t.get('natural') == 'tree_row': D['tree_rows'].append(line); continue
                 if t.get('aeroway') in ('runway', 'taxiway') and not line.is_ring:      # mapped as centre lines: give them their width
@@ -185,6 +324,9 @@ def load():
                     if t['aeroway'] == 'runway': D['runway_lines'].append(line)
                     continue
                 if t.get('railway') in ('rail', 'light_rail') and t.get('tunnel') != 'yes': D['rails'].append(line); continue
+                if A.metro and t.get('railway') == 'subway':   # lines in service only; a line has its name on both tracks, sidings have none
+                    D['metro'].append(dict(id=e['id'], tun=t.get('tunnel') == 'yes', svc='service' in t, line=line, up=t.get('bridge', 'no') != 'no', lay=int(t['layer']) if t.get('layer', '').lstrip('-').isdigit() else 0,
+                                           name='' if t.get('service') else (t.get('name') or '').split(':')[0].strip()))
                 if t.get('railway') or t.get('barrier'): continue
             polys = [p if p.is_valid else p.buffer(0) for p in element_polygons(e)]
             polys = [g for p in polys for g in getattr(p, 'geoms', [p]) if g.geom_type == 'Polygon' and g.intersects(clip)]
@@ -586,6 +728,49 @@ def draw_lamp(dr, d, ox, oy):
     dr.line([(x, top), (ax, ay)], fill=C('#5f6368'), width=1)
     dr.rectangle([ax - 2, ay, ax + 2, ay + 2], fill=C('#fff4c2'), outline=C('#5f6368'))
 
+def draw_deck(dr, d, ox, oy, GIRDER=GIRDER):
+    """one piece of a raised road or of the metro viaduct: (far0, far1, near1, near0) edge points, deck heights at both ends,
+    solid = wall down to the ground; a metro piece has the girder depth as one more value and lists its rails as the mark"""
+    (f0, f1, n1, n0), z0, z1, solid, f, col, mark, *g = d
+    if g: GIRDER = g[0]
+    def strip(a, b, lo0, hi0, lo1, hi1, c):                    # an upright face over the edge a-b
+        dr.polygon(P([iso(*a, lo0), iso(*b, lo1), iso(*b, hi1), iso(*a, hi0)], ox, oy), fill=c)
+    strip(f0, f1, z0, z0 + PARAPET, z1, z1 + PARAPET, shade(CONCRETE, 0.86))                # far parapet, its road side
+    side = shade(CONCRETE, f)
+    strip(n0, n1, 0 if solid else max(0, z0 - GIRDER), z0, 0 if solid else max(0, z1 - GIRDER), z1, side)
+    if not solid: dr.line(P([iso(*n0, max(0, z0 - GIRDER)), iso(*n1, max(0, z1 - GIRDER))], ox, oy), fill=shade(side, 0.6))
+    dr.polygon(P([iso(*f0, z0), iso(*f1, z1), iso(*n1, z1), iso(*n0, z0)], ox, oy), fill=col)
+    for t0, t1 in mark if g else ():                           # rails: how far across the deck each one lies at the two ends
+        dr.line(P([iso(f0[0] + (n0[0] - f0[0]) * t0, f0[1] + (n0[1] - f0[1]) * t0, z0), iso(f1[0] + (n1[0] - f1[0]) * t1, f1[1] + (n1[1] - f1[1]) * t1, z1)], ox, oy), fill=RAILS)
+    if mark and not g:
+        a, b = ((f0[0] + n0[0]) / 2, (f0[1] + n0[1]) / 2), ((f1[0] + n1[0]) / 2, (f1[1] + n1[1]) / 2)
+        if mark == 'centre': b, z1 = ((a[0] + b[0]) / 2, (a[1] + b[1]) / 2), (z0 + z1) / 2       # a dash on half of every piece
+        dr.line(P([iso(*a, z0), iso(*b, z1)], ox, oy), fill=MEDIAN if mark == 'median' else MARK, width=max(1, int((1.2 if mark == 'median' else 0.25) * S)))
+    strip(n0, n1, z0, z0 + PARAPET, z1, z1 + PARAPET, shade(CONCRETE, f + 0.08))
+    dr.line(P([iso(*n0, z0 + PARAPET), iso(*n1, z1 + PARAPET)], ox, oy), fill=shade(CONCRETE, 1.12))
+
+def face_out(dr, pts, col, out, ox, oy):
+    """face() for a polygon whose outside lies towards the vector out"""
+    n = newell(pts)
+    return face(dr, pts if n[0] * out[0] + n[1] * out[1] + n[2] * out[2] > 0 else pts[::-1], col, ox, oy)
+
+def draw_hall(dr, d, ox, oy):
+    """one bay of an elevated metro station: (far0, far1, near1, near0) edge points, rail level, the bottom of its block, roofed or not
+    (a line passes over it), end walls to draw as (edge point, edge point, outward direction). The concourse block under the tracks
+    with a strip of windows, a blue band at platform level, the glazed platform level over it and a vaulted roof."""
+    (f0, f1, n1, n0), z, bot, roofed, gables = d
+    ring = ccw([f0, f1, n1, n0, f0])
+    prism(dr, ring, bot, z - 2.8, CONCRETE, None, ox, oy, top=False)
+    prism(dr, ring, z - 2.8, z, CONCRETE, None, ox, oy, ('band', C('#3b4656')), top=False)
+    prism(dr, ring, z, z + 1.0, METRO_BLUE, None, ox, oy, top=False)
+    prism(dr, ring, z + 1.0, z + HALL, METRO_GLASS, shade(CONCRETE, 0.8), ox, oy, top=not roofed)
+    if not roofed: return
+    arch = [((1 - math.cos(j * math.pi / 6)) / 2, math.sin(j * math.pi / 6) * VAULT) for j in range(7)]      # across, from the far edge to the near
+    at = lambda a, b, t, h: (a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, z + HALL + h)
+    for (t0, h0), (t1, h1) in zip(arch, arch[1:]):
+        face_out(dr, [at(f0, n0, t0, h0), at(f1, n1, t0, h0), at(f1, n1, t1, h1), at(f0, n0, t1, h1)], METRO_ROOF, (0, 0, 1), ox, oy)
+    for a, b, out in gables: face_out(dr, [at(a, b, t, h) for t, h in arch], METRO_GLASS, (*out, 0), ox, oy)
+
 def draw_object(dr, o, ox, oy):
     kind, d = o
     if kind == 'bld': draw_building(dr, d, ox, oy)
@@ -596,10 +781,12 @@ def draw_object(dr, o, ox, oy):
     elif kind == 'people': draw_people(dr, d, ox, oy)
     elif kind == 'umbrella': draw_umbrella(dr, d, ox, oy)
     elif kind == 'lamp': draw_lamp(dr, d, ox, oy)
+    elif kind == 'deck': draw_deck(dr, d, ox, oy)
+    elif kind == 'hall': draw_hall(dr, d, ox, oy)
 
 # ---------------------------------------------------------------- scene generation
-def add(objs, kind, data, e, n, bb):
-    objs.append((e + n, kind, data, bb))
+def add(objs, kind, data, e, n, bb, k=0.0):
+    objs.append((e + n + k, kind, data, bb))                   # k: sort-key lean for things up on a flyover deck
 
 def bb_of(ring, hmax):
     es, ns = [p[0] for p in ring], [p[1] for p in ring]
@@ -607,7 +794,7 @@ def bb_of(ring, hmax):
 
 CAR_COLS = [('#f4f4f2', 35), ('#b9bcc0', 25), ('#6f7378', 10), ('#c0392b', 10), ('#2e5c9a', 8), ('#25262a', 7), ('#a8743a', 5)]
 
-def vehicle(rng, cls, c, u, objs):
+def vehicle(rng, cls, c, u, objs, z=0.0):
     big = cls in ('trunk', 'primary', 'secondary', 'primary_link', 'trunk_link')
     kind = rng.choices(('bike', 'car', 'auto', 'bus', 'lorry'), (38, 30, 18, 9 if big else 0, 5))[0]
     def at(shift): return (c[0] + u[0] * shift, c[1] + u[1] * shift)
@@ -629,12 +816,14 @@ def vehicle(rng, cls, c, u, objs):
     else:
         boxes = [(orect(at(-1.2), u, 3.0, 1.2), 0.8, 3.2, C('#c46a2a'), C(rng.choice(('#2f6fb0', '#3f8a4a', '#b0302f'))), None),
                  (orect(at(2.9), u, 1.0, 1.15), 0.5, 2.8, C(rng.choice(('#e8892a', '#f0c040'))), C('#ddd7c8'), None)]
-    add(objs, 'boxes', boxes, c[0], c[1], (c[0] - 6, c[1] - 6, c[0] + 6, c[1] + 6, 3.5))
+    if z: boxes = [(ring, h0 + z, h1 + z, *rest) for ring, h0, h1, *rest in boxes]          # up on a flyover deck, drawn after it
+    add(objs, 'boxes', boxes, c[0], c[1], (c[0] - 6, c[1] - 6, c[0] + 6, c[1] + 6, 3.5 + z), z and z + 8)
 
 VEH_GAP = {'trunk': 9, 'primary': 10, 'secondary': 15, 'tertiary': 24, 'primary_link': 18, 'secondary_link': 22,
            'trunk_link': 18, 'unclassified': 40, 'residential': 55, 'living_street': 80, 'service': 130}
 
 def make_vehicles(roads, objs):
+    decks = [r for r in roads if r['z']]; under = shapely.STRtree([r['poly'] for r in decks]) if decks else None
     for i, r in enumerate(roads):
         gap = VEH_GAP.get(r['cls'])
         if not gap: continue
@@ -652,8 +841,169 @@ def make_vehicles(roads, objs):
                     head = rng.choice((1, -1)); off = head * w / 4 * rng.uniform(0.7, 1.15)
                     if r['cls'] in ('residential', 'living_street', 'unclassified') and rng.random() < 0.5:
                         off = head * (w / 2 - 0.9)
-                vehicle(rng, r['cls'], (p.x - un * off, p.y + ue * off), (ue * head, un * head), objs)
+                z = zat(r, p) if r['z'] else 0.0
+                hid = under and not r['z'] and any(zat(decks[j], p) < LOW for j in under.query(p, predicate='intersects'))   # in the solid foot of a ramp
+                vehicle(rng, r['cls'], (p.x - un * off, p.y + ue * off), (ue * head, un * head), [] if hid else objs, z)
                 s += gap * rng.uniform(0.5, 1.5)
+
+def make_decks(roads, objs, shadows):
+    """--flyovers: every raised road becomes short pieces (deck, side, parapets) and piers under the bridges, sorted with the buildings.
+    The sort key leans on the height: where two decks overlap on screen the higher one must be drawn later."""
+    unit = lambda p, q: ((q[0] - p[0]) / (math.dist(p, q) or 1), (q[1] - p[1]) / (math.dist(p, q) or 1))
+    leave = {}                                                 # end point -> the directions in which raised roads leave it
+    for r in roads:
+        c = r['deck'].coords if r['z'] else ()
+        for p, q in ((c[0], c[1]), (c[-1], c[-2])) if c else (): leave.setdefault(pkey(p), []).append(unit(p, q))
+    for r in roads:
+        if not r['z']: continue
+        c, z, hw = list(r['deck'].coords), r['z'], r['w'] / 2
+        nrm = [(-uy, ux) for ux, uy in map(unit, c, c[1:])]    # left-hand unit normal of every piece
+        def past(p, q, n, s):                                  # the normal just past an end, on the raised road that carries on: the edges meet
+            dot = lambda m: m[0] * n[0] + m[1] * n[1]
+            m = max(((s * oy, -s * ox) for ox, oy in leave[pkey(p)] if (ox, oy) != unit(p, q)), key=dot, default=n)
+            return m if dot(m) > 0.5 else n
+        ext = [past(c[0], c[1], nrm[0], 1)] + nrm + [past(c[-1], c[-2], nrm[-1], -1)]
+        vn = [((a[0] + b[0]) / 2, (a[1] + b[1]) / 2) for a, b in zip(ext, ext[1:])]       # mitred at the vertices
+        left = [(e + hw * a / max(0.5, a * a + b * b), n + hw * b / max(0.5, a * a + b * b)) for (e, n), (a, b) in zip(c, vn)]
+        right = [(2 * e - x, 2 * n - y) for (e, n), (x, y) in zip(c, left)]
+        mark = None if r['w'] < 8 else 'median' if r['w'] >= 14 and not r['oneway'] else 'centre'
+        col, since = ASPHALT if r['w'] >= 8 else ASPHALT_MINOR, PIER_GAP / 2
+        for k, (a, b) in enumerate(nrm):
+            if not shapely.contains_xy(WORLD, (c[k][0] + c[k + 1][0]) / 2, (c[k][1] + c[k + 1][1]) / 2): continue
+            s = 1 if a + b > 0 else -1                         # which side faces the viewer
+            near, far = (left, right) if s > 0 else (right, left)
+            ring, zt = [far[k], far[k + 1], near[k + 1], near[k]], max(z[k], z[k + 1])
+            f = 0.62 + 0.42 * max(0.0, s * (a * LX + b * LY))
+            objs.append(((c[k][0] + c[k][1] + c[k + 1][0] + c[k + 1][1]) / 2 + zt, 'deck', (ring, z[k], z[k + 1], zt < LOW, f, col, mark), bb_of(ring, zt + 3)))
+            shadows.append(('p', list(Polygon(ring + [(e + SUN[0] * zt, n + SUN[1] * zt) for e, n in ring]).convex_hull.exterior.coords)))
+            since += math.dist(c[k], c[k + 1])
+            if since >= PIER_GAP and z[k] >= LOW:
+                since = 0.0
+                for t in ((-0.75, 0.75) if hw >= 5 else (0,)):  # two piers under a wide deck, one under a narrow one
+                    p = (c[k][0] + (left[k][0] - c[k][0]) * t, c[k][1] + (left[k][1] - c[k][1]) * t)
+                    add(objs, 'boxes', [(orect(p, (b, -a), 0.7, 0.7), 0, z[k] - GIRDER, PIER, PIER, None)], p[0], p[1], (p[0] - 2, p[1] - 2, p[0] + 2, p[1] + 2, z[k]))
+
+def make_metro(up, D, objs, shadows):
+    """--metro: the viaduct, its piers, the stations and the tunnel mouths, sorted with the buildings like the flyover decks.
+    Every track is its own way. Two tracks of one line that run side by side share one deck, centred on the line between them,
+    and the rails are drawn where the two tracks are mapped; where the tracks part (an island platform) the deck widens with
+    them. A track with no mate is a deck of its own; a siding or a link track is drawn first, so a line's deck lies over it."""
+    unit = lambda p, q: ((q[0] - p[0]) / (math.dist(p, q) or 1), (q[1] - p[1]) / (math.dist(p, q) or 1))
+    lines = [w for w in up if w['name']]; num = {id(w): n for n, w in enumerate(lines)}
+    tree, busy = shapely.STRtree([w['line'] for w in lines]), shapely.STRtree([r['poly'] for r in D['roads'] if r['z']])
+    street = [r for r in D['roads'] if not r['z']]; lanes = shapely.STRtree([r['poly'] for r in street])
+    stops = [s for w in up for s in w['stops']]
+    podia = [b for b, t, _ in D['buildings'] if station_block(b, t, stops)]      # the stations' mapped buildings: their concourses
+    houses = shapely.STRtree([b for b, t, _ in D['buildings'] if not station_block(b, t, stops)])
+    roofs = shapely.STRtree([b for b, _, _ in D['buildings']])
+    def key(mid, zt):                                          # a piece's place in the drawing order. Beside a concourse building, which is one
+        k = mid[0] + mid[1] + zt                               # wide object drawn at its centre, a piece is never drawn before that building
+        for b in podia:
+            pk = b.centroid.x + b.centroid.y
+            if k < pk and b.distance(Point(mid)) < 30: k = pk + 0.5 + 0.002 * (k - pk)
+        return k
+    def blocked(p, house=False):                               # no pier or stair foot stands here: under a road deck, in a carriageway
+        pt = Point(p)                                          # (the kerb strip, a wide road's median and the gap beside a one-way lane are free)
+        if len(busy.query(pt, predicate='dwithin', distance=2.5)): return True
+        for j in lanes.query(pt, predicate='dwithin', distance=1.0):
+            r = street[j]; d = r['line'].distance(pt)
+            if d < min(r['w'] / 2 - 1.0, 3.5 if r['oneway'] else 99) and not (r['w'] >= 11 and not r['oneway'] and d < 1.6): return True
+        return house and len(houses.query(pt, predicate='dwithin', distance=1.2)) > 0
+    def mates(w):                                              # the other track of the same line beside each vertex: (way, point on it, distance)
+        c, out, last = w['deck'].coords, [], None
+        for k, p in enumerate(c):
+            (ux, uy), cand = unit(c[max(k - 1, 0)], c[min(k + 1, len(c) - 1)]), []
+            for j in tree.query(Point(p), predicate='dwithin', distance=16.0):
+                o = lines[j]; q = o['deck'].interpolate(o['deck'].project(Point(p))); d = math.dist(p, (q.x, q.y))
+                if o is not w and o['name'] == w['name'] and d > 1 and abs((q.x - p[0]) * ux + (q.y - p[1]) * uy) < 0.5 * d: cand.append((d - 3.0 * (o is last), id(o), o, q, d))
+            out.append(min(cand)[2:] if cand else None); last = out[-1] and out[-1][0]      # the mate before keeps its place unless another is 3 m nearer
+        return out
+    for w in lines: w['mate'] = mates(w)
+    for w in up:
+        c, z, cen, hw, zc, mine, st, rail = list(w['deck'].coords), w['z'], [], [], [], [], [], []
+        for k, p in enumerate(c):
+            o, q, d = (w['mate'][k] if w['name'] else None) or (None, None, 0.0)
+            if o is not None:                                  # only if that track's own mate here is this one (a third track stands alone)
+                back = o['mate'][int(np.abs(o['cum'] - o['deck'].project(q)).argmin())]
+                if not back or back[0] is not w: o = None
+            cen.append(((p[0] + q.x) / 2, (p[1] + q.y) / 2) if o is not None else p); hw.append(d / 2 + TRACK if o is not None else TRACK)
+            zc.append(max(z[k], zat(o, q)) if o is not None else z[k]); mine.append(o is None or num[id(w)] < num[id(o)])
+            rail.append([p, (q.x, q.y)] if o is not None else [p])
+            st.append(any(math.dist(cen[-1], (s.x, s.y)) < STATION / 2 for s in w['stops'] + (o['stops'] if o is not None else [])) if w['name'] else False)
+        pair = [k for k in range(len(cen)) if hw[k] > TRACK]
+        for a, b in zip(pair, pair[1:]):                       # a short gap in the pairing (a jog in the mapped track) is bridged
+            for k in range(a + 1, b) if b - a <= 4 else ():
+                t = (k - a) / (b - a); mine[k] = mine[a]; zc[k] = zc[a] + (zc[b] - zc[a]) * t
+                cen[k], hw[k] = (cen[a][0] + (cen[b][0] - cen[a][0]) * t, cen[a][1] + (cen[b][1] - cen[a][1]) * t), hw[a] + (hw[b] - hw[a]) * t
+                rail[k] = [c[k], (2 * cen[k][0] - c[k][0], 2 * cen[k][1] - c[k][1])]
+        reach = [min(2, k, len(zc) - 1 - k) for k in range(len(zc))]
+        zc = w['zc'] = [sum(zc[k - r:k + r + 1]) / (2 * r + 1) for k, r in enumerate(reach)]      # the deck's height along this track: the higher of
+        nrm = [(-uy, ux) for ux, uy in map(unit, cen, cen[1:])]; nrm = [nrm[0]] + nrm + [nrm[-1]]  # the two tracks, eased where the pairing changes
+        vn = [((a[0] + b[0]) / 2, (a[1] + b[1]) / 2) for a, b in zip(nrm, nrm[1:])]         # the left-hand normal at each vertex, mitred
+        vn = [(a / max(0.5, a * a + b * b), b / max(0.5, a * a + b * b)) for a, b in vn]
+        def edges(hl, hr): return [(e + h * a, n + h * b) for (e, n), (a, b), h in zip(cen, vn, hl)], [(e - h * a, n - h * b) for (e, n), (a, b), h in zip(cen, vn, hr)]
+        def wing(k, sg):                                       # how far a station's platform reaches beyond the deck: it keeps clear of the houses
+            edge = Point(cen[k][0] + sg * hw[k] * vn[k][0], cen[k][1] + sg * hw[k] * vn[k][1])
+            near = houses.query(edge, predicate='dwithin', distance=PLATFORM + 1.5)
+            return min([PLATFORM] + [max(0.3, float(houses.geometries[j].distance(edge)) - 1.5) for j in near])
+        wl, wr = ([wing(k, sg) if st[k] else PLATFORM for k in range(len(cen))] for sg in (1, -1))
+        wl, wr = ([min(v[max(k - 1, 0):k + 2]) for k in range(len(v))] for v in (wl, wr))
+        deck, hall, since, run, last = edges(hw, hw), edges([h + x for h, x in zip(hw, wl)], [h + x for h, x in zip(hw, wr)]), SPAN / 2, 0.0, -9
+        for k in range(len(cen) - 1):
+            mid, (ux, uy), L = ((cen[k][0] + cen[k + 1][0]) / 2, (cen[k][1] + cen[k + 1][1]) / 2), unit(cen[k], cen[k + 1]), math.dist(cen[k], cen[k + 1])
+            stn = st[k] and st[k + 1]; run = run + L if stn else 0.0
+            if not (mine[k] or mine[k + 1]) or not shapely.contains_xy(WORLD, *mid): continue
+            if w['svc'] and len(roofs.query(Point(mid), predicate='intersects')): continue        # a siding inside the depot's shed
+            if not w['name'] and len(tree.query(Point(mid), predicate='dwithin', distance=TRACK)): continue   # a crossover within a line's own deck
+            s = 1 if ux - uy > 0 else -1                       # which side faces the viewer (the left-hand normal is (-uy, ux))
+            (left, right), zt = (hall if stn else deck), max(zc[k], zc[k + 1]); near, far = (left, right) if s > 0 else (right, left)
+            ring, f = [far[k], far[k + 1], near[k + 1], near[k]], 0.62 + 0.42 * max(0.0, s * (-uy * LX + ux * LY))
+            shadows.append(('p', list(Polygon(ring + [(e + SUN[0] * zt, n + SUN[1] * zt) for e, n in ring]).convex_hull.exterior.coords)))
+            if not stn:
+                def across(i, p):                              # where a track lies between the far and the near edge, and half a gauge in the same measure
+                    (fx, fy), (nx, ny) = far[i], near[i]; l2 = (nx - fx) ** 2 + (ny - fy) ** 2
+                    return ((p[0] - fx) * (nx - fx) + (p[1] - fy) * (ny - fy)) / l2, 0.72 / math.sqrt(l2)
+                marks = [(t0 + sg * g0, t1 + sg * g1) for p0, p1 in zip(rail[k], rail[k + 1]) for (t0, g0), (t1, g1) in [(across(k, p0), across(k + 1, p1))] for sg in (-1, 1)]
+                objs.append((key(mid, zt) - (0 if w['name'] else 3), 'deck', (ring, zc[k], zc[k + 1], zt < LOW, f, TRACKBED, marks, BOX), bb_of(ring, zt + 3)))
+                since += L
+                if since < SPAN or zc[k] < LOW + BOX: continue
+                top, n = zc[k] - BOX, vn[k]; at = lambda i, d: (cen[i][0] + n[0] * d, cen[i][1] + n[1] * d)
+                j = next((j for j in (k, k + 1, k - 1, k + 2, k - 2) if last + 2 < j < len(cen) and not w['on'][j] and zc[j] >= LOW + BOX and not blocked(cen[j])), None)
+                if j is not None:                              # a single pier with a hammerhead, moved along the track off a carriageway
+                    legs = [(orect(cen[j], (ux, uy), 0.9, 0.9), 0, zc[j] - BOX - 1.2, PIER, PIER, None), (orect(cen[j], vn[j], min(hw[j] - 1.0, 2.8), 1.0), zc[j] - BOX - 1.2, zc[j] - BOX, PIER, PIER, None)]
+                    since, last = 0.0, j; add(objs, 'boxes', legs, *cen[j], (cen[j][0] - 3, cen[j][1] - 3, cen[j][0] + 3, cen[j][1] + 3, top))
+                    continue
+                side = [next((d for d in np.arange(max(hw[k], 5.2 if w['on'][k] else 0) + 1.0, 17.0, 1.5) if not blocked(at(k, sg * d), True)), None) for sg in (1, -1)]
+                if None not in side:                           # else a portal frame that straddles the road, the deck or the line under it
+                    a_, b_ = at(k, side[0]), at(k, -side[1]); legs = [(orect(q, (ux, uy), 0.9, 0.9), 0, top - 1.4, PIER, PIER, None) for q in sorted((a_, b_), key=sum)]
+                    legs.append((orect(((a_[0] + b_[0]) / 2, (a_[1] + b_[1]) / 2), n, (side[0] + side[1]) / 2 + 0.9, 1.0), top - 1.4, top, PIER, PIER, None))
+                    since, last = 0.0, k; add(objs, 'boxes', legs, *cen[k], bb_of([q for g in legs for q in g[0]], top))
+                continue
+            over = any(o['name'] != w['name'] and zat(o, Point(mid)) > zt + 3 for o in (lines[j] for j in tree.query(Point(mid), predicate='dwithin', distance=2 * TRACK)))
+            block = any(b.distance(Point(mid)) < hw[k] for b in podia)         # over the station's mapped building: that is the concourse
+            bot = w['on'][k] + HALL if w['on'][k] else zt - 2.8 if block else zt - CONCOURSE      # a station over another line's station stands on it
+            first, end = k == 0 or not st[k - 1], k + 2 >= len(st) or not st[k + 2]
+            gables = [(far[i], near[i], out) for i, out, is_end in ((k, (-ux, -uy), first), (k + 1, (ux, uy), end)) if is_end and out[0] + out[1] > 0]
+            objs.append((key(mid, zt), 'hall', (ring, zt, bot, not over, gables), bb_of(ring, zt + HALL + VAULT + 1)))
+            if w['on'][k] or block: continue
+            legs = [(orect(q, (ux, uy), 0.8, 0.8), 0, bot, PIER, PIER, None) for t in (0.15, 0.85) for q in [(far[k][0] + (near[k][0] - far[k][0]) * t, far[k][1] + (near[k][1] - far[k][1]) * t)]
+                    if not blocked(q, True)] if k % 3 == 0 else []
+            for dist, sg in ((30.0, -1), (STATION - 30.0, 1)): # stairs down to the street on both sides, near both ends, where there is room
+                for edge, out in ((left[k], 1), (right[k], -1)) if run - L < dist <= run else ():
+                    steps = [(edge[0] - uy * out * 2.2 + ux * sg * i * 3.2, edge[1] + ux * out * 2.2 + uy * sg * i * 3.2) for i in range(4)]
+                    if not any(blocked(q, True) or any(b.contains(Point(q)) for b in podia) for q in steps):
+                        legs += [(orect(q, (ux, uy), 1.6, 1.8), 0, bot * (1 - i / 4), CONCRETE, shade(CONCRETE, 0.9), None) for i, q in enumerate(steps)]
+            if legs: add(objs, 'boxes', legs, *mid, bb_of([q for g in legs for q in g[0]], bot))
+    seen = set()                                               # a tunnel mouth: a concrete frame with a dark opening, where a tunnel meets open track
+    for t in D['metro']:
+        for p in (t['line'].coords[0], t['line'].coords[-1]) if t['tun'] else ():
+            for o in D['metro']:
+                c = o['line'].coords; q = c[1] if pkey(c[0]) == pkey(p) else c[-2] if pkey(c[-1]) == pkey(p) else None
+                if o['tun'] or q is None or (pkey(p), id(o)) in seen or not shapely.contains_xy(WORLD, *p): continue
+                seen.add((pkey(p), id(o))); u = unit(p, q)
+                frame = (orect((p[0] - u[0] * 2.0, p[1] - u[1] * 2.0), u, 2.4, 3.4), 0, 5.6, CONCRETE, shade(CONCRETE, 0.9), None)
+                mouth = (orect((p[0] + u[0] * 0.5, p[1] + u[1] * 0.5), u, 0.3, 2.3), 0, 4.4, C('#2b2a2e'), C('#2b2a2e'), None)
+                add(objs, 'boxes', [frame, mouth] if u[0] + u[1] > 0 else [mouth, frame], *p, (p[0] - 6, p[1] - 6, p[0] + 6, p[1] + 6, 6))
 
 def make_trees(D, blds, sea, objs, shadows):
     rng = np.random.default_rng(11)
@@ -961,10 +1311,15 @@ def main():
     def log(msg): print(f'[{time.time() - t0:6.1f}s] {msg}', flush=True)
     D = load(); log(f"loaded {len(D['buildings'])} buildings, {len(D['roads'])} roads, {len(D['ground'])} areas, {len(D['trees'])} mapped trees")
     sea = sea_polygon(D['coast'])
+    if A.flyovers: raise_roads(D['roads'], [p for p, _ in D['water']] + [sea] * (sea is not None))
+    metro = raise_metro(D['metro'], D['stops'], D['roads']) if A.metro else []
+    halls = [s for w in metro for s in w['stops']]             # a station is drawn at each of these
     objs, shadows, ground_extra = [], [], []
     drop = make_temples(D, D['buildings'], objs, ground_extra)
     for i, (poly, tags, osm_id) in enumerate(D['buildings']):
         if i in drop: continue
+        block = bool(halls) and station_block(poly, tags, halls)
+        if block: tags = {**tags, 'height': str(RAIL - 2.8)}                    # the station's mapped building: the concourse, up to the platforms
         if tags.get('building') == 'temple' and tags.get('historic'):          # Shore Temple, rathas: unpainted granite vimanas
             for g in stone_vimanas(poly, osm_id):
                 ring = orect(g['c'], g['u'], g['hl'], g['hs'])
@@ -977,6 +1332,7 @@ def main():
             shadows.append(('e', c.x + SUN[0] * h * 0.6, c.y + SUN[1] * h * 0.6, r))
             continue
         b = prep_building(poly, tags, osm_id)
+        if block: b.update(kind='flat', ring=ccw(list(poly.exterior.coords)), h=RAIL - 2.8, wall=CONCRETE, roof=shade(CONCRETE, 0.93), items=[])
         top = b['h'] + (b.get('pitch', 0) or 0) + 4.5
         c = poly.centroid
         add(objs, 'bld', b, c.x, c.y, bb_of(b['ring'], top))
@@ -987,7 +1343,11 @@ def main():
             shadows.append(('p', list(Polygon(ring + [(e + SUN[0] * ht * 0.85, n + SUN[1] * ht * 0.85) for e, n in ring]).convex_hull.exterior.coords)))
     log(f'{len(objs)} buildings + temples prepared')
     make_trees(D, D['buildings'], sea, objs, shadows); log(f'trees done, {len(objs)} objects')
+    if A.metro: D['rails'] += [w['line'] for w in D['metro'] if not (w['up'] or w['tun'])]      # metro track on the ground, depot yards too. Added after
+                                                                                                # the trees: one tree fewer would re-roll every tree after it
     make_vehicles(D['roads'], objs); log(f'vehicles done, {len(objs)} objects')
+    if A.flyovers: make_decks(D['roads'], objs, shadows); log(f'flyovers done, {len(objs)} objects')
+    if A.metro: make_metro(metro, D, objs, shadows); log(f'metro done, {len(objs)} objects')
     make_beach(D, sea, objs, shadows); log(f'beach done, {len(objs)} objects')
     for g in ground_extra:
         if g[0] == 'shadow': shadows.append(('p', list(g[1].exterior.coords)))
@@ -1033,9 +1393,9 @@ def main():
         index(G['flat'], screen_bb(*geom.bounds), (col, geom))
     road_items = []
     for r in sorted(D['roads'], key=lambda r: r['w']):
-        if r['cls'] in MAJOR: road_items.append((SIDEWALK, r['line'].buffer(r['w'] / 2 + 1.6, join_style=2)))
+        if r['cls'] in MAJOR and not r['z']: road_items.append((SIDEWALK, r['line'].buffer(r['w'] / 2 + 1.6, join_style=2)))
     for r in sorted(D['roads'], key=lambda r: r['w']):
-        road_items.append((ASPHALT if r['w'] >= 8 else ASPHALT_MINOR, r['poly']))
+        if not r['z']: road_items.append((ASPHALT if r['w'] >= 8 else ASPHALT_MINOR, r['poly']))     # raised roads are drawn as decks
     G['roadpolys'] = {}
     for col, geom in road_items:
         geom = geom.intersection(WORLD)
@@ -1048,6 +1408,7 @@ def main():
                 index(G['lines'], screen_bb(*part.bounds), (kind, list(part.coords)))
     for l in D['paths']: add_line('path', l)
     for r in D['roads']:
+        if r['z']: continue
         if r['w'] >= 8 and not r['oneway']:
             add_line('median' if r['w'] >= 14 else 'centre', r['line'])
         elif r['w'] >= 8: add_line('centre', r['line'])

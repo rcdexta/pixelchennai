@@ -1,9 +1,13 @@
 # agent.cloud runs this app. `agc init` sets the name; see AGENTS.md for how to work on it.
 [app]
 name = "pixel-chennai"
+org = "madras-software-574bf4"   # the organization this folder builds in; agc uses this machine's agent there
 icon = "icon.svg"   # a gopuram in pixel steps
 starter = "python@v1.2.26"   # the agent.cloud starter this app began from (agc init wrote it)
 started = "live"   # it began on the Live screen: the welcome page says it's about to be built
+
+[features]
+map = false   # rc, 19 Nov 2026: no feature map for this app; ships stop reading features.toml
 
 [service.web]
 port    = 8080
@@ -40,6 +44,18 @@ steps = [
   "GET /og.jpg -> 200",
 ]
 
+[[check.smoke]]
+name   = "both map layers refresh redrawn Kathipara tiles and keep untouched Marina tiles cached"
+proves = ["map.refresh-redrawn-tiles"]
+steps  = ["GET /api/map/proof/refresh-redrawn-tiles -> 200"]
+
+# The visible decks and piers are artwork on the tile host, not something the URL smoke check can prove.
+[[verify]]
+name   = "Kathipara's flyovers stand on piers in both map layers"
+proves = ["map.raised-flyovers"]
+path   = "/#kathipara-urban-square"
+goal   = "Zoom in on Kathipara Urban Square. In AI art, look for flyover decks at different heights and visible piers below the elevated roads. Switch AI art off and check for the same raised decks and piers in the plain drawing. Pass only if you can see them in both map layers, not in a Places thumbnail."
+
 # Asked for as a picture, a missing file answers 404 on a mirror (Vite gives the page only to a request that takes HTML),
 # so each step proves its picture is there, and nothing more: their pins, names and search are tests/test_search.py's.
 [[check.smoke]]
@@ -67,7 +83,7 @@ proves = ["search.coordinates"]
 steps  = ["GET /api/search/proof/coordinates -> 200"]
 
 [[check.smoke]]
-name   = "coordinates off the map, Tambaram and Vandalur Zoo say they're outside it"
+name   = "coordinates off the map and Vandalur Zoo say they're outside it"
 proves = ["search.outside"]
 steps  = ["GET /api/search/proof/outside -> 200"]
 
@@ -104,6 +120,26 @@ steps = [
   "DELETE /api/issues/{r.id} {sid: 'someone-else-{run}'} -> 404",
   "DELETE /api/issues/{r.id} {sid: 'browser-{run}'} -> 200",
 ]
+
+# No proves: ships stopped reading features.toml ([features] map = false). A step asserts only a status, so that the list
+# holds this browser's reports and nobody else's is tests/test_app.py's to prove. The last GET guards the public list of
+# everyone's reports that an earlier release removed: it must stay gone.
+[[check.smoke]]
+name  = "a browser asks what became of its own reports, and nobody is given a list of everyone's"
+steps = [
+  "POST /api/issues {x: 1000, y: 2000, kind: 'Seam', note: 'smoke {run}', sid: 'browser-{run}'} -> 201 as r",
+  "POST /api/issues/mine {sid: 'browser-{run}'} -> 200",
+  "POST /api/issues/mine {sid: 'someone-else-{run}'} -> 200",
+  "POST /api/issues/mine {sid: 'short'} -> 400",
+  "GET /api/issues/mine -> 404",
+  "GET /api/issues -> 404",
+  "DELETE /api/issues/{r.id} {sid: 'browser-{run}'} -> 200",
+]
+
+[[check.invariant]]   # no proves. Built CONCURRENTLY, which can leave an index behind that no query uses
+name  = "the index My reports reads by is there and whole"
+after = "20261120064426_reports_by_browser"
+sql   = "SELECT 'reports_sid_created' AS missing WHERE NOT EXISTS (SELECT 1 FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE i.indrelid = 'reports'::regclass AND c.relname = 'reports_sid_created' AND i.indisvalid)"
 
 [[check.smoke]]   # on a mirror and in a rehearsal nothing checks memories (no key, or a rehearsal), so it stays pending
 name  = "a memory is pinned, stays unseen until checked, and is taken back only by its own browser"
@@ -153,6 +189,16 @@ name = "one row per browser"
 proves = ["visitors.counted-once"]
 sql  = "SELECT sid FROM visitors GROUP BY sid HAVING count(*) > 1"
 
+# No proves: no part of features.toml covers the buses yet. They are static files the Buses tool loads (web/public/bus.js).
+[[check.smoke]]
+name  = "the Buses tool's script, route index, timetable and far routes are there"
+steps = [
+  "GET /bus.js -> 200",
+  "GET /bus_x6.json -> 200",
+  "GET /bus_tt_x6.json -> 200",
+  "GET /bus_far_x6.json -> 200",
+]
+
 [[check.smoke]]
 name  = "what self-repair did is listed"
 proves = ["self-repair.listed"]
@@ -186,6 +232,34 @@ sql  = "SELECT id FROM reports WHERE kind NOT IN ('Seam', 'Sea', 'Wrong place', 
 [[check.invariant]]   # no proves: it guards the schema, and no part of features.toml covers it
 name = "the unused starter tables are declared kept"
 sql  = "SELECT c.relname FROM pg_class c WHERE c.relnamespace = 'public'::regnamespace AND c.relkind = 'r' AND c.relname IN ('users', 'sessions', 'notes', 'jobs', 'mcp_grants', 'mcp_refresh', 'mcp_nonces', 'mcp_registrations', 'mcp_calls', 'mcp_approvals', 'mcp_blocked', 'mcp_points') AND coalesce(obj_description(c.oid, 'pg_class'), '') NOT LIKE 'agc:kept:%'"
+
+# The worker expires the latest snapshot after 24 hours. Allow two more hours for its cleanup cadence and poll backoff.
+[[check.invariant]]
+name = "no live flight snapshot is overdue for expiration"
+sql  = "SELECT id FROM flights_live WHERE built_at < now() - interval '26 hours'"
+
+# Check B-tree key membership after the migration is recorded. The platform's
+# unindexed-id warning separately checks for a leading key.
+[[check.invariant]]
+name = "reviewed MCP IDs are B-tree index keys after migration"
+after = "20261212213133_mcp_id_indexes"
+sql  = """
+SELECT target.rel, target.col
+FROM (VALUES ('public.mcp_grants'::regclass, 'subject_id'),
+             ('public.mcp_grants'::regclass, 'client_id'),
+             ('public.mcp_points'::regclass, 'subject_id')) AS target(rel, col)
+WHERE NOT EXISTS (
+  SELECT 1
+  FROM pg_index i
+  CROSS JOIN LATERAL unnest(i.indkey) WITH ORDINALITY AS k(attnum, position)
+  JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum
+  JOIN pg_class c ON c.oid = i.indexrelid
+  JOIN pg_am am ON am.oid = c.relam
+  WHERE i.indrelid = target.rel AND a.attname = target.col
+    AND k.position <= i.indnkeyatts
+    AND i.indisvalid AND i.indisready AND i.indpred IS NULL AND am.amname = 'btree'
+)
+"""
 
 [mcp]
 server = "none"

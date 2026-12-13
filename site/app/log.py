@@ -30,6 +30,8 @@ LOG_CONFIG: dict[str, Any] = {
         "uvicorn": {"handlers": ["stdout"], "level": "INFO", "propagate": False},
         "uvicorn.error": {"handlers": ["stdout"], "level": "INFO", "propagate": False},
         "uvicorn.access": {"handlers": [], "level": "WARNING", "propagate": False},
+        # httpx says INFO for every request it makes; the flights worker makes about 20 a minute (app/flights/run.py)
+        "httpx": {"level": "WARNING"},
     },
 }
 

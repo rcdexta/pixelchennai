@@ -1,18 +1,19 @@
-# agent.cloud starter: Python
+# Pixel Chennai
 
-A small, complete app to grow from. It opens on a welcome page that says truthfully where it runs and what's working, and its Notes example at `/notes` shows every piece together: people sign in with Google or an email link, keep notes, and get an email for each note. It's built on FastAPI, psycopg 3 and uv, with a React UI. It covers everything an agent.cloud app needs: sign-in, a worker with a job queue, email, migrations, checks and observability. It passes the [starter spec](https://github.com/summationai/agc-starters/blob/main/SPEC.md).
+The web app behind [pixelchennai.com](https://pixelchennai.com): a public deep-zoom map of Greater Chennai, drawn as
+isometric pixel art, with search, places, a metro you can ride, fault reports that the map repairs by itself, and
+memories pinned by visitors. It runs on agent.cloud.
 
 ## Run it
 
 ```sh
-agc init --stack python --name <what-it-does>   # in an empty folder: copies this, creates the app
-uv sync && npm ci                                # once, and after a dependency changes
-agc up --detach                                  # your mirror: http://localhost:<port>, reloading on save
-agc check && agc ship
+uv sync && npm ci      # once, and after a dependency changes. You need uv and Node 24
+agc up --detach        # your mirror: http://localhost:<port>, reloading on save
+uv run pytest          # the app's tests
+agc check              # the app's declared checks, on your mirror
 ```
 
-You need uv and Node 24 (for the UI). `agc up` doesn't install dependencies: run `uv sync && npm ci` first.
+## Before you change anything
 
-## Layout
-
-The server is `app/main.py` (routes), `auth.py` (sign-in), `worker.py` (jobs) and `db.py`. The UI is in `web/src/`, the same as the TypeScript starter's: the welcome page in `App.tsx` (its facts come from `app/welcome.py`, `GET /api/welcome`) and the Notes example in `Notes.tsx`. Both are yours to replace. Schema changes go in `migrations/`, and the checks in `agentcloud.toml`. AGENTS.md says how to add a route, a table or a job.
+Read the section "This app: Pixel Chennai" at the end of `AGENTS.md`. It says where things are, which files not to
+touch, and who publishes: rc decides what goes live.

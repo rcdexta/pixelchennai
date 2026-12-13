@@ -34,6 +34,15 @@ target-version = "py312"
 select = ["E", "F", "I", "B", "UP", "S"]
 ignore = ["S101"]
 
+[tool.ruff.lint.per-file-ignores]
+# the flights builder came from the map's research scripts (qa/flights in the map's repository), dense on purpose: one
+# judgement a line. Its logic is held to every rule; only its layout is not.
+"app/flights/build.py" = ["E401", "E501", "E701", "E702", "E731", "E741", "B008", "B905"]
+"app/flights/taxi.py" = ["E401", "E501", "E701", "E702", "E731", "E741", "B008", "B905"]
+
+[tool.ruff.format]
+exclude = ["app/flights/build.py", "app/flights/taxi.py"]  # their one judgement a line stays as it is (see above)
+
 [tool.pyright]
 include = ["app", "tests"]
 typeCheckingMode = "basic"

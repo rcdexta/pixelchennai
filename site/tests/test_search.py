@@ -76,10 +76,11 @@ def test_search_forgives_spelling_spacing_and_punctuation() -> None:
     assert gajendra[0] == ["poi", "Gajendra Circle", "Adyar"]
 
 
-def test_tambaram_and_vandalur_zoo_say_they_are_outside_the_map() -> None:
+def test_tambaram_is_on_the_map_now_and_vandalur_zoo_says_it_is_outside() -> None:
     tambaram, zoo = search("Tambaram", "Vandalur Zoo")
-    assert tambaram[0] == ["outside", "Tambaram", ""]
-    assert ["poi", "Tambaram Sanatorium", ""] in tambaram  # what it found before is still there, and Enter still goes to it
+    assert tambaram[0][:2] == ["area", "Tambaram"]  # the city grew south-west: Tambaram is a locality on the map, no longer "outside"
+    assert not any(row[0] == "outside" for row in tambaram)
+    assert ["poi", "Tambaram Sanatorium", ""] in tambaram  # what it found before is still there
     assert zoo == [["outside", "Vandalur Zoo", ""]]
 
 

@@ -18,6 +18,7 @@
     waiting: 'சரிபார்க்கும் வரை இது உங்களுக்கு மட்டுமே தெரியும்.', back: 'திரும்பப் பெறு', taken: 'திரும்பப் பெறப்பட்டது.', flag: 'முறையிடு', flagged: 'நன்றி, முறையிடப்பட்டது.',
     many: 'நினைவுகள் இங்கே',
   };
+  if (matchMedia('(hover: none)').matches) { EN.hint = 'Tap a spot to pin a memory of it'; TA.hint = TA.hint.split(' · ')[0]; }   // a touch screen: one taps, and there is no Esc key
   const t = k => (ta ? TA : EN)[k];
   const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
   const store = { get: k => { try { return localStorage.getItem(k); } catch { return null; } }, set: (k, v) => { try { localStorage.setItem(k, v); } catch {} } };

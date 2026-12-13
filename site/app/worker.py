@@ -19,12 +19,14 @@ import psycopg
 
 from . import log, memories, redraw
 from .env import required
+from .flights import run as flights
 from .jobs import CLAIM, connect, work
 from .log import LOG_CONFIG
 
 required("AGC_EMAIL_URL", "AGC_EMAIL_TOKEN")  # a missing one stops the worker at once, with its name
 POLL_S = float(os.environ.get("WORKER_POLL_SECONDS", "10"))
 IDLE_MAX_S = float(os.environ.get("WORKER_IDLE_MAX_SECONDS", "600"))
+FLIGHTS_PRUNE_S = 3600
 stopping = False
 
 
@@ -44,8 +46,17 @@ def main() -> None:
     checker = threading.Thread(target=memories.watch, args=(lambda: stopping,), name="memories", daemon=True)
     if memories.ready():
         checker.start()
+    # Live flights read their feed on a thread of their own all day, and save for pages as app/flights/run.py says.
+    flying = threading.Thread(target=flights.watch, args=(lambda: stopping,), name="flights", daemon=True)
+    if flights.ready():
+        flying.start()
     wait = POLL_S
+    flights_prune_at = time.monotonic()
     while not stopping:
+        now = time.monotonic()
+        if now >= flights_prune_at and os.environ.get("AGC_RUN") != "rehearsal":
+            flights.prune_snapshot()
+            flights_prune_at = now + FLIGHTS_PRUNE_S
         try:
             with connect() as conn:
                 job = conn.execute(CLAIM).fetchone()
@@ -70,6 +81,8 @@ def main() -> None:
         wait = min(wait * 2, IDLE_MAX_S)
     if checker.is_alive():
         checker.join(timeout=20)  # a check in flight finishes; one the model is slow on is tried again next time
+    if flying.is_alive():
+        flying.join(timeout=15)  # it saves its picture and lets the next worker save at once
     log.info("worker stopped")
     sys.exit(0)
 
